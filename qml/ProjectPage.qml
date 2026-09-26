@@ -599,6 +599,8 @@ Item {
                             width: parent ? parent.width : 0
                             // 展开区上下留白由 contentPadding 提供，逐行列表自身间距为 0。
                             contentPadding: Enums.spacing.m
+                            // 头部标题/副标题长文本折行显示，不再被单行省略截断。
+                            wrapHeaderText: true
                             title: model.headingText
                             content: model.summaryText
                             expanded: page.issueGroupExpanded(model.key)
@@ -655,15 +657,10 @@ Item {
                                     topPadding: Enums.spacing.s
                                     visible: text !== ""
                                     text: model.moreText
-                                    color: Enums.accentColor
-                                    font.family: Enums.fontFamily
-                                    font.pixelSize: Enums.typography.caption
-                                    font.underline: true
-                                    MouseArea {
-                                        anchors.fill: parent
-                                        cursorShape: Qt.PointingHandCursor
-                                        onClicked: page.setIssueGroupExpanded(model.key, false)
-                                    }
+                                    // 引擎封装的超链接样式：强调色、手型光标、可点击、悬停下划线。
+                                    type: Enums.label.type_hyperlink
+                                    underlineOnHover: false
+                                    onClicked: page.setIssueGroupExpanded(model.key, false)
                                 }
                             }
                         }

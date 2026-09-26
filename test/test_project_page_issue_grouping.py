@@ -220,13 +220,15 @@ def test_project_page_merges_same_kind_issues() -> None:
         "text: modelData.detail",
         "Separator {",
         "type: Enums.separator.horizontal",
-        # 展开区排版：行内容与分隔线之间留白，尾部提示做成可点击的超链接。
+        # 展开区排版：行内容与分隔线之间留白，尾部提示用引擎封装的超链接样式。
         "spacing: Enums.spacing.xs",
         'objectName: "issueGroupMoreLink"',
-        "font.underline: true",
-        "color: Enums.accentColor",
+        "type: Enums.label.type_hyperlink",
+        "underlineOnHover: false",
         "topPadding: Enums.spacing.s",
         "onClicked: page.setIssueGroupExpanded(model.key, false)",
+        # 头部标题/副标题折行显示。
+        "wrapHeaderText: true",
         # 委托里必须用 model.xxx 访问与 Expander 属性同名的角色，否则会自引用。
         "title: model.headingText",
         "content: model.summaryText",
