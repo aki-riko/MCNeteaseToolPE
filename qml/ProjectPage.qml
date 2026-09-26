@@ -21,7 +21,12 @@ Item {
     property string resultMessage: ""
     property var pendingIssues: []
     property int pendingIssueIndex: 0
+    property int totalIssueCount: 0
+    // 已展开全部源文件的同类问题分组键(默认折叠，只列出前若干条)。
+    property var expandedIssueKeys: ({})
     readonly property int issueBatchSize: 24
+    // 折叠时每个分组最多直接列出的源文件条数。
+    readonly property int collapsedIssuePathLimit: 8
     readonly property bool busy: backend ? backend.busy : false
 
     FontMetrics {
@@ -49,6 +54,111 @@ Item {
                     status, Text.ElideRight, Math.max(0, Number(availableWidth)))
     }
 
+    // 同类问题分组键：同一错误码下的同一类问题合并为一项，与具体文件无关。
+    function issueGroupKey(issue) {
+        return [issue.code, issue.severity, issue.title].join("\u001f")
+    }
+
+    function joinUnique(existing, value) {
+        if (value === "" || existing.indexOf(value) >= 0) return existing
+        return existing === "" ? value : existing + "\n" + value
+    }
+
+    // 把逐文件的问题列表合并为“错误码 + 问题类型”分组，组内保留全部源文件与差异说明。
+    // 行文本用 "\n" 分隔的字符串保存：ListModel 会把数组角色包装成嵌套模型，
+    // 无法再调用 join/slice；显示文本直接在数据层生成，展示不依赖角色类型。
+    // 折叠时只直接列出前 collapsedIssuePathLimit 条源文件。
+    function groupedIssues(issues) {
+        var groups = []
+        var indexes = ({})
+        var source = issues || []
+        for (var i = 0; i < source.length; ++i) {
+            var issue = source[i]
+            var key = issueGroupKey(issue)
+            var index = indexes[key]
+            var path = issue.path === undefined || issue.path === null ? "" : String(issue.path)
+            var detail = issue.detail === undefined || issue.detail === null ? "" : String(issue.detail)
+            if (index === undefined) {
+                indexes[key] = groups.length
+                groups.push({
+                    "key": key,
+                    "code": issue.code,
+                    "codeName": issue.codeName,
+                    "severity": issue.severity,
+                    "title": issue.title,
+                    "count": 1,
+                    "details": detail,
+                    "paths": path
+                })
+                continue
+            }
+            var group = groups[index]
+            group.count += 1
+            group.paths = joinUnique(group.paths, path)
+            group.details = joinUnique(group.details, detail)
+        }
+        for (var j = 0; j < groups.length; ++j)
+            groups[j] = describeIssueGroup(groups[j])
+        return groups
+    }
+
+    // 把分组补全为可直接渲染的展示文本，避免委托里再做一次数据整理。
+    function describeIssueGroup(group) {
+        var allPaths = group.paths === "" ? [] : group.paths.split("\n")
+        var limit = collapsedIssuePathLimit
+        var collapsedPaths = allPaths.slice(0, Math.min(allPaths.length, limit))
+        group.pathCount = allPaths.length
+        group.collapsedPaths = collapsedPaths.join("\n")
+        group.policyText = group.details === "" ? "" : group.details.split("\n").join("、")
+        group.toggleHint = allPaths.length > limit
+                             ? qsTr("展开其余 %1 项源文件").arg(allPaths.length - limit) : ""
+        group.expandHint = allPaths.length > limit ? qsTr("收起源文件列表") : ""
+        return group
+    }
+
+    // 某个分组是否已展开全部源文件。
+    function issueGroupExpanded(key) {
+        return expandedIssueKeys[key] === true
+    }
+
+    // 只读摘要：按当前折叠状态给出每组的实际展示文本，供离屏回归测试断言语义。
+    function issueGroupDigest() {
+        var rows = []
+        for (var i = 0; i < issueModel.count; ++i) {
+            var row = issueModel.get(i)
+            var expanded = issueGroupExpanded(row.key)
+            rows.push({
+                "key": row.key,
+                "code": row.code,
+                "codeName": row.codeName,
+                "severity": row.severity,
+                "title": row.title,
+                "count": row.count,
+                "heading": row.codeName + " · " + row.title
+                           + (row.count > 1 ? qsTr("（合并 %1 项）").arg(row.count) : ""),
+                "policyText": row.policyText,
+                "pathsText": expanded ? row.paths : row.collapsedPaths,
+                "pathCount": row.pathCount,
+                "toggleHint": row.toggleHint,
+                "expandHint": row.expandHint,
+                "expanded": expanded
+            })
+        }
+        return JSON.stringify({
+            "rows": rows,
+            "classCount": issueModel.count,
+            "total": totalIssueCount
+        })
+    }
+
+    function toggleIssueGroup(key) {
+        var next = {}
+        for (var existing in expandedIssueKeys)
+            next[existing] = expandedIssueKeys[existing]
+        next[key] = next[key] !== true
+        expandedIssueKeys = next
+    }
+
     function clearResult() {
         clearIssueQueue()
         logModel.clear()
@@ -64,12 +174,15 @@ Item {
         issueAppendTimer.stop()
         pendingIssues = []
         pendingIssueIndex = 0
+        totalIssueCount = 0
+        expandedIssueKeys = ({})
         issueModel.clear()
     }
 
     function installIssues(issues) {
         clearIssueQueue()
-        pendingIssues = issues || []
+        totalIssueCount = (issues || []).length
+        pendingIssues = groupedIssues(issues)
         if (pendingIssues.length > 0) issueAppendTimer.start()
     }
 
@@ -78,11 +191,19 @@ Item {
         var end = Math.min(source.length, pendingIssueIndex + issueBatchSize)
         for (var i = pendingIssueIndex; i < end; ++i) {
             issueModel.append({
+                "key": source[i].key,
+                "code": source[i].code,
                 "codeName": source[i].codeName,
                 "severity": source[i].severity,
                 "title": source[i].title,
-                "detail": source[i].detail,
-                "path": source[i].path
+                "count": source[i].count,
+                "details": source[i].details,
+                "paths": source[i].paths,
+                "collapsedPaths": source[i].collapsedPaths,
+                "pathCount": source[i].pathCount,
+                "policyText": source[i].policyText,
+                "toggleHint": source[i].toggleHint,
+                "expandHint": source[i].expandHint
             })
         }
         pendingIssueIndex = end
@@ -408,7 +529,7 @@ Item {
                     spacing: Enums.spacing.m
 
                     Label {
-                        text: qsTr("审核问题（%1 项）").arg(issueModel.count)
+                        text: qsTr("审核问题（%1 类，共 %2 项）").arg(issueModel.count).arg(page.totalIssueCount)
                         color: Enums.textColor.primary
                         font.family: Enums.fontFamily
                         font.pixelSize: Enums.typography.subtitle
@@ -418,13 +539,18 @@ Item {
                     Repeater {
                         model: issueModel
                         delegate: Column {
+                            id: issueRow
+
+                            readonly property bool expandedPaths: page.issueGroupExpanded(key)
+
                             width: parent ? parent.width : 0
                             spacing: Enums.spacing.xs
                             Label {
                                 width: parent ? parent.width : 0
-                                text: model.codeName + " · " + model.title
-                                color: model.severity === "error" ? Enums.statusLevel.errorColor
-                                       : model.severity === "warning" ? Enums.statusLevel.warningColor
+                                text: codeName + " · " + title
+                                      + (count > 1 ? qsTr("（合并 %1 项）").arg(count) : "")
+                                color: severity === "error" ? Enums.statusLevel.errorColor
+                                       : severity === "warning" ? Enums.statusLevel.warningColor
                                        : Enums.textColor.primary
                                 font.family: Enums.fontFamily
                                 font.pixelSize: Enums.typography.body
@@ -433,11 +559,36 @@ Item {
                             }
                             Label {
                                 width: parent ? parent.width : 0
-                                text: model.detail + (model.path === "" ? "" : "\n" + model.path)
+                                visible: text !== ""
+                                text: policyText
                                 color: Enums.textColor.secondary
                                 font.family: Enums.fontFamily
                                 font.pixelSize: Enums.typography.caption
                                 wrapMode: Text.WrapAnywhere
+                            }
+                            Label {
+                                width: parent ? parent.width : 0
+                                visible: text !== ""
+                                text: expandedPaths ? paths : collapsedPaths
+                                color: Enums.textColor.secondary
+                                font.family: Enums.fontFamily
+                                font.pixelSize: Enums.typography.caption
+                                wrapMode: Text.NoWrap
+                                elide: Text.ElideMiddle
+                            }
+                            Label {
+                                width: parent ? parent.width : 0
+                                visible: expandedPaths ? expandHint !== "" : toggleHint !== ""
+                                text: expandedPaths ? expandHint : toggleHint
+                                color: Enums.textColor.secondary
+                                font.family: Enums.fontFamily
+                                font.pixelSize: Enums.typography.caption
+                                font.underline: true
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: page.toggleIssueGroup(key)
+                                }
                             }
                         }
                     }
