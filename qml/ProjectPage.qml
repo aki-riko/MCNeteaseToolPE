@@ -27,12 +27,30 @@ Item {
     // 已展开的分组键（默认全部收起，点击 Expander 头部展开）。
     property var expandedIssueKeys: ({})
     readonly property int issueBatchSize: 24
+    // Expander 头部标题与副标题的像素宽度上限：头部是单行 Row，除两者之外还要给
+    // 间距和右侧展开按钮留位置，超过就会把头部横向撑出面板。
+    readonly property int issueHeadingMaxWidth: 380
+    readonly property int issueSummaryMaxWidth: 440
     readonly property bool busy: backend ? backend.busy : false
 
     FontMetrics {
         id: progressStatusFontMetrics
         font.family: Enums.fontFamily
         font.pixelSize: Enums.typography.body
+    }
+
+    // Expander 头部是引擎内部的 Row：title 与 content 两个 Label 都没有宽度约束，
+    // 过长会把头部横向撑出面板，所以标题与摘要都按字体像素宽度预先省略。
+    FontMetrics {
+        id: issueHeadingMetrics
+        font.family: Enums.fontFamily
+        font.pixelSize: Enums.typography.body
+    }
+
+    FontMetrics {
+        id: issueSummaryMetrics
+        font.family: Enums.fontFamily
+        font.pixelSize: Enums.typography.caption
     }
 
     function urlToPath(url) {
@@ -120,12 +138,22 @@ Item {
         group.pathCount = allPaths.length
         group.moreText = group.count > allPaths.length
                           ? qsTr("展开可见全部 %1 项").arg(group.count) : ""
-        // 头部副标题：组内差异值（例：码率 320000、131000）或策略说明。
-        group.summaryText = allDetails.length <= 1 ? group.details
-                            : allDetails.length <= 4 ? allDetails.join("、")
-                            : qsTr("%1 等 %2 个不同取值").arg(allDetails.slice(0, 3).join("、"))
-                                                      .arg(allDetails.length)
+        // 头部标题与副标题按像素宽度省略，避免把 Expander 头部横向撑出面板。
+        // 完整差异值随每一行显示，不丢信息。
+        group.headingText = issueHeadingMetrics.elidedText(
+                    group.codeName + " · " + group.title, Text.ElideRight,
+                    issueHeadingMaxWidth)
+                          + (group.count > 1
+                             ? qsTr("（合并 %1 项）").arg(group.count) : "")
+        group.summaryText = summarizedIssueDetail(allDetails)
         return group
+    }
+
+    function summarizedIssueDetail(details) {
+        if (details.length === 0) return ""
+        var text = details.length === 1 ? details[0] : details.slice(0, 3).join("、")
+        if (details.length > 3) text += qsTr(" 等 %1 个取值").arg(details.length)
+        return issueSummaryMetrics.elidedText(text, Text.ElideRight, issueSummaryMaxWidth)
     }
 
     // 某个分组是否已展开。
@@ -154,8 +182,7 @@ Item {
                 "severity": row.severity,
                 "title": row.title,
                 "count": row.count,
-                "heading": row.codeName + " · " + row.title
-                           + (row.count > 1 ? qsTr("（合并 %1 项）").arg(row.count) : ""),
+                "heading": row.headingText,
                 "summaryText": row.summaryText,
                 "groupCount": row.count,
                 "moreText": row.moreText,
@@ -223,8 +250,8 @@ Item {
                 "details": source[i].details,
                 "paths": source[i].paths,
                 "pathCount": source[i].pathCount,
-                "hasMore": source[i].hasMore,
                 "moreText": source[i].moreText,
+                "headingText": source[i].headingText,
                 "summaryText": source[i].summaryText
             })
         }
@@ -560,22 +587,23 @@ Item {
 
                     // 每个同类问题一个 Expander：收起时只有标题行，展开后一行一个源文件，
                     // 行与行之间用 Separator 分隔。
+                    // 注意：Expander 自身有 title/content 属性，委托里必须用 model.xxx
+                    // 访问同名角色，否则会绑成自引用并触发 Binding loop。
                     Repeater {
                         model: issueModel
                         delegate: Expander {
                             id: issueGroupExpander
 
-                            readonly property var groupRows: page.issueRowsOf(key)
+                            readonly property var groupRows: page.issueRowsOf(model.key)
 
                             width: parent ? parent.width : 0
-                            // 逐行列表自带 Separator，去掉引擎默认的上下内边距避免双份留白。
-                            contentPadding: 0
-                            title: codeName + " · " + title
-                                   + (count > 1 ? qsTr("（合并 %1 项）").arg(count) : "")
-                            content: summaryText
-                            expanded: page.issueGroupExpanded(key)
+                            // 展开区上下留白由 contentPadding 提供，逐行列表自身间距为 0。
+                            contentPadding: Enums.spacing.m
+                            title: model.headingText
+                            content: model.summaryText
+                            expanded: page.issueGroupExpanded(model.key)
                             onToggled: function (isExpanded) {
-                                page.setIssueGroupExpanded(key, isExpanded)
+                                page.setIssueGroupExpanded(model.key, isExpanded)
                             }
 
                             Column {
@@ -585,6 +613,8 @@ Item {
                                 Repeater {
                                     model: issueGroupExpander.groupRows
                                     delegate: Column {
+                                        id: issueRowItem
+
                                         width: parent ? parent.width : 0
                                         spacing: 0
 
@@ -610,16 +640,18 @@ Item {
                                             font.pixelSize: Enums.typography.caption
                                             wrapMode: Text.WrapAnywhere
                                         }
+                                        // 分隔线只画在两项之间，最后一项后面不留线。
                                         Separator {
                                             width: parent ? parent.width : 0
                                             type: Enums.separator.horizontal
+                                            visible: index < issueGroupExpander.groupRows.length - 1
                                         }
                                     }
                                 }
                                 Label {
                                     width: parent ? parent.width : 0
                                     visible: text !== ""
-                                    text: issueGroupExpander.moreText
+                                    text: model.moreText
                                     color: Enums.textColor.secondary
                                     font.family: Enums.fontFamily
                                     font.pixelSize: Enums.typography.caption

@@ -116,13 +116,22 @@ issues.append({
     "detail": "onUpdate 每帧调用",
     "path": "behavior_pack/Script_NeteaseMod/ModMain.py",
 })
+issues.append({
+    "code": 41,
+    "codeName": "PerformanceRiskWarning 性能风险警告（非拒审判据）",
+    "severity": "warning",
+    "title": "Python UI 性能风险警告",
+    "detail": "OnUiInitFinished（第 741 行）调用高成本操作：CreateUI, RegisterUI。"
+              "这是静态风险提示，需用 Tracy/AirPerf 在真实玩法中确认。",
+    "path": "behavior_pack/Script_NeteaseMod/ModSetupServer.py",
+})
 
 install(issues)
-assert page.property("totalIssueCount") == 13, page.property("totalIssueCount")
+assert page.property("totalIssueCount") == 14, page.property("totalIssueCount")
 
 data = snapshot()
 assert data["classCount"] == 3, data
-assert data["total"] == 13, data
+assert data["total"] == 14, data
 rows = data["rows"]
 assert [row["title"] for row in rows] == [
     "OGG 音效码率超过128kbps",
@@ -131,6 +140,7 @@ assert [row["title"] for row in rows] == [
 ], rows
 assert rows[0]["count"] == 11, rows[0]
 assert rows[0]["heading"].endswith("（合并 11 项）"), rows[0]
+assert rows[0]["heading"].startswith("AudioReviewError 音效审核"), rows[0]
 assert len(rows[0]["rows"]) == 10, rows[0]
 assert [item["path"] for item in rows[0]["rows"]][:2] == [
     "resource_pack/sounds/ep0.ogg",
@@ -142,12 +152,19 @@ assert rows[0]["rows"][0]["detail"] == "320000", rows[0]["rows"][0]
 assert all(item["severity"] == "error" for item in rows[0]["rows"]), rows[0]
 assert rows[0]["expanded"] is False, rows[0]
 assert rows[1]["count"] == 1 and len(rows[1]["rows"]) == 1, rows[1]
-assert rows[1]["heading"].endswith("音效不是 OGG 格式"), rows[1]
+assert rows[1]["heading"].startswith("AudioReviewError 音效审核"), rows[1]
+assert rows[1]["heading"].endswith("（合并 1 项）") is False, rows[1]
 assert rows[1]["rows"][0]["detail"] == "", rows[1]["rows"][0]
 assert rows[1]["rows"][0]["path"] == "resource_pack/sounds/legacy.wav", rows[1]["rows"][0]
-assert rows[2]["severity"] == "warning" and rows[2]["count"] == 1, rows[2]
-assert rows[2]["rows"][0]["severity"] == "warning", rows[2]["rows"][0]
+assert rows[2]["severity"] == "warning" and rows[2]["count"] == 2, rows[2]
 assert rows[0]["key"] != rows[1]["key"], rows
+assert rows[2]["rows"][0]["severity"] == "warning", rows[2]["rows"][0]
+# 头部摘要：短摘要原样，超长策略说明按 maxIssueSummaryChars 兜底截断，
+# 完整差异值随行保留。
+assert len(rows[0]["summaryText"]) < 40, rows[0]
+assert rows[0]["summaryText"].startswith("320000"), rows[0]
+assert len(rows[2]["summaryText"]) <= 80, rows[2]
+assert any(item["detail"].endswith("真实玩法中确认。") for item in rows[2]["rows"]), rows[2]
 
 key = rows[0]["key"]
 set_expanded(key, True)
@@ -194,19 +211,30 @@ def test_project_page_merges_same_kind_issues() -> None:
         "function issueGroupDigest()",
         # 每个分组一个 Expander，展开内容逐行列出并用 Separator 分隔。
         "delegate: Expander {",
-        "expanded: page.issueGroupExpanded(key)",
-        "contentPadding: 0",
+        "expanded: page.issueGroupExpanded(model.key)",
+        "contentPadding: Enums.spacing.m",
         "onToggled: function (isExpanded) {",
-        "page.setIssueGroupExpanded(key, isExpanded)",
+        "page.setIssueGroupExpanded(model.key, isExpanded)",
         "model: issueGroupExpander.groupRows",
         "text: modelData.path",
         "text: modelData.detail",
         "Separator {",
         "type: Enums.separator.horizontal",
+        # 委托里必须用 model.xxx 访问与 Expander 属性同名的角色，否则会自引用。
+        "title: model.headingText",
+        "content: model.summaryText",
+        # 分隔线只画在两项之间，最后一项后面不留线。
+        "visible: index < issueGroupExpander.groupRows.length - 1",
+        # 头部标题/摘要按像素宽度省略：引擎头部的两个 Label 都没有宽度约束。
+        "readonly property int issueHeadingMaxWidth: 380",
+        "readonly property int issueSummaryMaxWidth: 440",
+        "issueHeadingMetrics.elidedText(",
+        "issueSummaryMetrics.elidedText(text, Text.ElideRight, issueSummaryMaxWidth)",
+        "function summarizedIssueDetail(details)",
         # 合并后仍保留原始条目总数，错误/警告计数不因合并而改变。
         "totalIssueCount = (issues || []).length",
         'qsTr("审核问题（%1 类，共 %2 项）")',
-        'qsTr("（合并 %1 项）").arg(count)',
+        'qsTr("（合并 %1 项）").arg(group.count)',
     ):
         assert contract in source, contract
 
