@@ -21,7 +21,39 @@ Item {
     property bool embedded: false
     property var pendingIssues: []
     property int pendingIssueIndex: 0
+    property int totalIssueCount: 0
     readonly property int issueBatchSize: 24
+
+    function issueGroupKey(issue) {
+        return [issue.code, issue.severity, issue.title, issue.detail].join("\u001f")
+    }
+
+    function groupedIssues(issues) {
+        var groups = []
+        var indexes = ({})
+        var source = issues || []
+        for (var i = 0; i < source.length; ++i) {
+            var issue = source[i]
+            var key = issueGroupKey(issue)
+            var index = indexes[key]
+            if (index === undefined) {
+                indexes[key] = groups.length
+                groups.push({
+                    "code": issue.code,
+                    "codeName": issue.codeName,
+                    "severity": issue.severity,
+                    "title": issue.title,
+                    "detail": issue.detail,
+                    "count": 1,
+                    "paths": issue.path === "" ? [] : [issue.path]
+                })
+            } else {
+                groups[index].count += 1
+                if (issue.path !== "") groups[index].paths.push(issue.path)
+            }
+        }
+        return groups
+    }
 
     function urlToPath(url) {
         var s = url.toString()
@@ -33,12 +65,15 @@ Item {
         issueAppendTimer.stop()
         pendingIssues = []
         pendingIssueIndex = 0
+        totalIssueCount = 0
         issueModel.clear()
     }
 
     function installIssues(issues) {
         clearIssueQueue()
-        pendingIssues = issues || []
+        var grouped = groupedIssues(issues)
+        totalIssueCount = (issues || []).length
+        pendingIssues = grouped
         if (pendingIssues.length > 0) issueAppendTimer.start()
     }
 
@@ -52,7 +87,8 @@ Item {
                 "severity": source[i].severity,
                 "title": source[i].title,
                 "detail": source[i].detail,
-                "path": source[i].path
+                "paths": source[i].paths,
+                "count": source[i].count
             })
         }
         pendingIssueIndex = end
@@ -252,7 +288,7 @@ Item {
                     width: parent ? parent.width : 0
                     spacing: Enums.spacing.m
                     Label {
-                        text: qsTr("问题明细 (") + issueModel.count + qsTr(" 项)")
+                        text: qsTr("问题明细（%1 类，共 %2 项）").arg(issueModel.count).arg(page.totalIssueCount)
                         color: Enums.textColor.primary
                         font.family: Enums.fontFamily
                         font.pixelSize: Enums.typography.subtitle
@@ -305,13 +341,22 @@ Item {
                             }
                             Label {
                                 width: parent ? parent.width : 0
-                                text: model.path
+                                text: qsTr("共 %1 项").arg(model.count)
                                 color: Enums.textColor.secondary
                                 font.family: Enums.fontFamily
                                 font.pixelSize: Enums.typography.caption
                                 wrapMode: Text.NoWrap
                                 elide: Text.ElideMiddle
-                                visible: model.path !== ""
+                                visible: model.count > 0
+                            }
+                            Label {
+                                width: parent ? parent.width : 0
+                                text: model.paths.join("\n")
+                                color: Enums.textColor.secondary
+                                font.family: Enums.fontFamily
+                                font.pixelSize: Enums.typography.caption
+                                wrapMode: Text.WrapAnywhere
+                                visible: model.count > 0
                             }
                         }
                     }

@@ -21,6 +21,7 @@ Item {
     property string resultMessage: ""
     property var pendingIssues: []
     property int pendingIssueIndex: 0
+    property int totalIssueCount: 0
     readonly property int issueBatchSize: 24
     readonly property bool busy: backend ? backend.busy : false
 
@@ -49,6 +50,37 @@ Item {
                     status, Text.ElideRight, Math.max(0, Number(availableWidth)))
     }
 
+    function issueGroupKey(issue) {
+        return [issue.code, issue.severity, issue.title, issue.detail].join("\u001f")
+    }
+
+    function groupedIssues(issues) {
+        var groups = []
+        var indexes = ({})
+        var source = issues || []
+        for (var i = 0; i < source.length; ++i) {
+            var issue = source[i]
+            var key = issueGroupKey(issue)
+            var index = indexes[key]
+            if (index === undefined) {
+                indexes[key] = groups.length
+                groups.push({
+                    "code": issue.code,
+                    "codeName": issue.codeName,
+                    "severity": issue.severity,
+                    "title": issue.title,
+                    "detail": issue.detail,
+                    "count": 1,
+                    "paths": issue.path === "" ? [] : [issue.path]
+                })
+            } else {
+                groups[index].count += 1
+                if (issue.path !== "") groups[index].paths.push(issue.path)
+            }
+        }
+        return groups
+    }
+
     function clearResult() {
         clearIssueQueue()
         logModel.clear()
@@ -64,12 +96,15 @@ Item {
         issueAppendTimer.stop()
         pendingIssues = []
         pendingIssueIndex = 0
+        totalIssueCount = 0
         issueModel.clear()
     }
 
     function installIssues(issues) {
         clearIssueQueue()
-        pendingIssues = issues || []
+        var grouped = groupedIssues(issues)
+        totalIssueCount = (issues || []).length
+        pendingIssues = grouped
         if (pendingIssues.length > 0) issueAppendTimer.start()
     }
 
@@ -82,7 +117,8 @@ Item {
                 "severity": source[i].severity,
                 "title": source[i].title,
                 "detail": source[i].detail,
-                "path": source[i].path
+                "paths": source[i].paths,
+                "count": source[i].count
             })
         }
         pendingIssueIndex = end
@@ -408,7 +444,7 @@ Item {
                     spacing: Enums.spacing.m
 
                     Label {
-                        text: qsTr("审核问题（%1 项）").arg(issueModel.count)
+                        text: qsTr("审核问题（%1 类，共 %2 项）").arg(issueModel.count).arg(page.totalIssueCount)
                         color: Enums.textColor.primary
                         font.family: Enums.fontFamily
                         font.pixelSize: Enums.typography.subtitle
@@ -433,7 +469,7 @@ Item {
                             }
                             Label {
                                 width: parent ? parent.width : 0
-                                text: model.detail + (model.path === "" ? "" : "\n" + model.path)
+                                text: model.detail + (model.count > 0 ? qsTr("\n共 %1 项\n").arg(model.count) + model.paths.join("\n") : "")
                                 color: Enums.textColor.secondary
                                 font.family: Enums.fontFamily
                                 font.pixelSize: Enums.typography.caption
