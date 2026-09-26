@@ -63,9 +63,10 @@ def install(payload):
     pump()
 
 
-def toggle(key):
+def set_expanded(key, expanded):
     assert QMetaObject.invokeMethod(
-        page, "toggleIssueGroup", Qt.ConnectionType.DirectConnection, Q_ARG("QVariant", key)
+        page, "setIssueGroupExpanded", Qt.ConnectionType.DirectConnection,
+        Q_ARG("QVariant", key), Q_ARG("QVariant", expanded),
     )
     pump(60)
 
@@ -129,36 +130,38 @@ assert [row["title"] for row in rows] == [
     "Python UI 性能风险警告",
 ], rows
 assert rows[0]["count"] == 11, rows[0]
-assert rows[0]["pathCount"] == 10, rows[0]
 assert rows[0]["heading"].endswith("（合并 11 项）"), rows[0]
-assert rows[0]["policyText"].count("、") == 10, rows[0]
-assert rows[1]["count"] == 1 and rows[1]["pathCount"] == 1, rows[1]
+assert len(rows[0]["rows"]) == 10, rows[0]
+assert [item["path"] for item in rows[0]["rows"]][:2] == [
+    "resource_pack/sounds/ep0.ogg",
+    "resource_pack/sounds/ep1.ogg",
+], rows[0]
+# 组内每个源文件携带自身差异值与严重级别（同一文件重复出现只保留一次）。
+assert len({item["path"] for item in rows[0]["rows"]}) == 10, rows[0]
+assert rows[0]["rows"][0]["detail"] == "320000", rows[0]["rows"][0]
+assert all(item["severity"] == "error" for item in rows[0]["rows"]), rows[0]
+assert rows[0]["expanded"] is False, rows[0]
+assert rows[1]["count"] == 1 and len(rows[1]["rows"]) == 1, rows[1]
 assert rows[1]["heading"].endswith("音效不是 OGG 格式"), rows[1]
+assert rows[1]["rows"][0]["detail"] == "", rows[1]["rows"][0]
+assert rows[1]["rows"][0]["path"] == "resource_pack/sounds/legacy.wav", rows[1]["rows"][0]
 assert rows[2]["severity"] == "warning" and rows[2]["count"] == 1, rows[2]
+assert rows[2]["rows"][0]["severity"] == "warning", rows[2]["rows"][0]
 assert rows[0]["key"] != rows[1]["key"], rows
-# 折叠时只直接列出前 8 条源文件，并提示其余条数。
-assert rows[0]["expanded"] is False
-assert len(rows[0]["pathsText"].split("\n")) == 8, rows[0]
-assert rows[0]["toggleHint"] == "展开其余 2 项源文件", rows[0]
-assert rows[0]["expandHint"] == "收起源文件列表", rows[0]
-assert rows[1]["pathsText"] == "resource_pack/sounds/legacy.wav", rows[1]
-assert rows[1]["toggleHint"] == "", rows[1]
 
 key = rows[0]["key"]
-toggle(key)
+set_expanded(key, True)
 expanded = snapshot()["rows"][0]
 assert expanded["expanded"] is True, expanded
-assert len(expanded["pathsText"].split("\n")) == 10, expanded
+assert len(expanded["rows"]) == 10, expanded
 
-toggle(key)
-collapsed = snapshot()["rows"][0]
-assert collapsed["expanded"] is False, collapsed
-assert len(collapsed["pathsText"].split("\n")) == 8, collapsed
+set_expanded(key, False)
+assert snapshot()["rows"][0]["expanded"] is False
 
-# 换一次结果后折叠状态必须复位，重新按 8 条折叠。
+# 换一次结果后展开状态必须复位。
 install(issues)
 assert page.property("expandedIssueKeys").toVariant() == {}
-assert len(snapshot()["rows"][0]["pathsText"].split("\n")) == 8
+assert snapshot()["rows"][0]["expanded"] is False
 
 image = window.grabWindow()
 assert not image.isNull()
@@ -180,25 +183,30 @@ def test_project_page_merges_same_kind_issues() -> None:
         "function joinUnique(existing, value)",
         "group.paths = joinUnique(group.paths, path)",
         "group.details = joinUnique(group.details, detail)",
-        # 数组角色会被 ListModel 包装成嵌套模型，展示文本因此在数据层生成。
+        # 展示数据在数据层生成：一行一个源文件，附自身差异值与严重级别。
         "function describeIssueGroup(group)",
-        "group.collapsedPaths = collapsedPaths.join(\"\\n\")",
-        'group.details === "" ? "" : group.details.split("\\n").join("、")',
-        'qsTr("展开其余 %1 项源文件").arg(allPaths.length - limit)',
-        'qsTr("收起源文件列表")',
+        '"path": allPaths[i],',
+        '"detail": showRowDetail && i < allDetails.length ? allDetails[i] : "",',
+        '"severity": group.severity,',
+        "group.rows = rows",
+        "function issueRowsOf(key)",
+        "issueRowIndex = index",
         "function issueGroupDigest()",
+        # 每个分组一个 Expander，展开内容逐行列出并用 Separator 分隔。
+        "delegate: Expander {",
+        "expanded: page.issueGroupExpanded(key)",
+        "contentPadding: 0",
+        "onToggled: function (isExpanded) {",
+        "page.setIssueGroupExpanded(key, isExpanded)",
+        "model: issueGroupExpander.groupRows",
+        "text: modelData.path",
+        "text: modelData.detail",
+        "Separator {",
+        "type: Enums.separator.horizontal",
         # 合并后仍保留原始条目总数，错误/警告计数不因合并而改变。
         "totalIssueCount = (issues || []).length",
         'qsTr("审核问题（%1 类，共 %2 项）")',
         'qsTr("（合并 %1 项）").arg(count)',
-        # 委托按折叠状态渲染数据层给出的展示文本。
-        "text: expandedPaths ? paths : collapsedPaths",
-        "text: expandedPaths ? expandHint : toggleHint",
-        "visible: expandedPaths ? expandHint !== \"\" : toggleHint !== \"\"",
-        "readonly property bool expandedPaths: page.issueGroupExpanded(key)",
-        "onClicked: page.toggleIssueGroup(key)",
-        "property var expandedIssueKeys: ({})",
-        "function toggleIssueGroup(key)",
     ):
         assert contract in source, contract
 

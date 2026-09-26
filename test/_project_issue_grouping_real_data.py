@@ -72,9 +72,10 @@ def digest() -> dict:
     return json.loads(str(result))
 
 
-def toggle(key: str) -> None:
+def set_expanded(key: str, expanded: bool) -> None:
     assert QMetaObject.invokeMethod(
-        page, "toggleIssueGroup", Qt.ConnectionType.DirectConnection, Q_ARG("QVariant", key)
+        page, "setIssueGroupExpanded", Qt.ConnectionType.DirectConnection,
+        Q_ARG("QVariant", key), Q_ARG("QVariant", expanded),
     )
     pump(0.1)
 
@@ -89,26 +90,26 @@ assert data["total"] == len(issues), data["total"]
 assert data["classCount"] == len(distinct), data["classCount"]
 assert sum(row["count"] for row in data["rows"]) == len(issues)
 for row in data["rows"]:
-    collapsed_lines = len(row["pathsText"].splitlines())
-    assert row["pathCount"] <= row["count"], row
-    assert collapsed_lines == min(row["pathCount"], 8), row
-    assert row["expanded"] is False
-    assert (row["toggleHint"] != "") == (row["pathCount"] > 8), row
+    assert row["expanded"] is False, row
+    assert sum(1 for item in row["rows"] if item["path"] != "") == len(row["rows"]), row
+    assert all(item["groupKey"] == row["key"] for item in row["rows"]), row
+    assert len({item["path"] for item in row["rows"]}) == len(row["rows"]), row
     print(
-        f"  {row['count']:4d} 项 / {row['pathCount']:3d} 个源文件  折叠显示 {collapsed_lines} 行  "
-        f"{row['heading']}"
+        f"  {row['count']:4d} 项 / {len(row['rows']):3d} 行（每行一个源文件）  {row['heading']}"
     )
-    if row["toggleHint"]:
-        print(f"        {row['toggleHint']}；{row['policyText'][:60]}")
+    if row["summaryText"]:
+        print(f"        副标题：{row['summaryText'][:70]}")
+    if row["moreText"]:
+        print(f"        {row['moreText']}")
 
-# 展开/收起必须还原完整列表。
-key = data["rows"][0]["key"]
-expected = data["rows"][0]["pathCount"]
-toggle(key)
+# 展开后逐行数据必须完整、与头部计数一致，并能收起复位。
+first = data["rows"][0]
+set_expanded(first["key"], True)
 expanded = digest()["rows"][0]
 assert expanded["expanded"] is True, expanded
-assert len(expanded["pathsText"].splitlines()) == expected, expanded
-toggle(key)
+assert len(expanded["rows"]) == len(first["rows"]), expanded
+assert [item["path"] for item in expanded["rows"]] == [item["path"] for item in first["rows"]]
+set_expanded(first["key"], False)
 assert digest()["rows"][0]["expanded"] is False
 
 if screenshot:
