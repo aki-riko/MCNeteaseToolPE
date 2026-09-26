@@ -616,7 +616,8 @@ Item {
                                         id: issueRowItem
 
                                         width: parent ? parent.width : 0
-                                        spacing: 0
+                                        // 内容与分隔线之间各留一份间距，避免行内容贴着线。
+                                        spacing: Enums.spacing.xs
 
                                         Label {
                                             width: parent ? parent.width : 0
@@ -649,12 +650,20 @@ Item {
                                     }
                                 }
                                 Label {
+                                    objectName: "issueGroupMoreLink"
                                     width: parent ? parent.width : 0
+                                    topPadding: Enums.spacing.s
                                     visible: text !== ""
                                     text: model.moreText
-                                    color: Enums.textColor.secondary
+                                    color: Enums.accentColor
                                     font.family: Enums.fontFamily
                                     font.pixelSize: Enums.typography.caption
+                                    font.underline: true
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: page.setIssueGroupExpanded(model.key, false)
+                                    }
                                 }
                             }
                         }
