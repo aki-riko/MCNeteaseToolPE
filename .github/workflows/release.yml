@@ -218,6 +218,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
+          # 本地签名发布时 Release 会先于 CI 创建；存在时保留已上传的签名产物，
+          # 不让 CI 用未签名构建覆盖。
+          gh release view $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+              Write-Output "Release $env:RELEASE_TAG already exists; keep signed assets."
+              exit 0
+          }
           $artifactDir = Join-Path $env:GITHUB_WORKSPACE "build\release-artifacts"
           $assets = Get-ChildItem -LiteralPath $artifactDir -File |
               ForEach-Object { $_.FullName }
