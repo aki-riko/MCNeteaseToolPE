@@ -13,7 +13,7 @@ from pathlib import Path
 import tempfile
 import uuid
 
-from PySide6.QtCore import QObject, Signal, Slot
+from PySide6.QtCore import Property, QObject, Signal, Slot
 
 from .pack_scanner import (
     _absolute,
@@ -383,25 +383,58 @@ class UuidBackend(QObject):
     logMessage = Signal(str, str)
     analyzed = Signal(str, list)
     finished = Signal(bool, int, str)
+    busyChanged = Signal()
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._task_handle = None
+        self._busy = False
+
+    def _is_busy(self) -> bool:
+        return self._busy
+
+    busy = Property(bool, _is_busy, notify=busyChanged)
+
+    def _set_busy(self, value: bool) -> None:
+        if self._busy == value:
+            return
+        self._busy = value
+        self.busyChanged.emit()
 
     @Slot(str)
     def analyze(self, project_dir: str) -> None:
+        if self._busy:
+            self.logMessage.emit("UUID 操作正在执行，请稍候", "warn")
+            return
         from prismqml import run_in_pool
 
-        handle = run_in_pool(_analyze, project_dir)
+        self._set_busy(True)
+        try:
+            handle = run_in_pool(_analyze, project_dir)
+        except Exception as error:  # noqa: BLE001 - 调度失败必须恢复界面状态
+            LOGGER.exception("UUID 预览后台任务启动失败")
+            self._set_busy(False)
+            self.logMessage.emit(f"UUID 预览启动失败:{error}", "error")
+            return
         self._task_handle = handle
         handle.succeeded.connect(self._on_analyzed)
         handle.failed.connect(self._on_task_failed)
 
     @Slot(str)
     def generate(self, project_dir: str) -> None:
+        if self._busy:
+            self.logMessage.emit("UUID 操作正在执行，请稍候", "warn")
+            return
         from prismqml import run_in_pool
 
-        handle = run_in_pool(_generate, project_dir)
+        self._set_busy(True)
+        try:
+            handle = run_in_pool(_generate, project_dir)
+        except Exception as error:  # noqa: BLE001 - 调度失败必须恢复界面状态
+            LOGGER.exception("UUID 重写后台任务启动失败")
+            self._set_busy(False)
+            self.finished.emit(False, 0, f"UUID 重写启动失败:{error}")
+            return
         self._task_handle = handle
         handle.succeeded.connect(self._on_generated)
         handle.failed.connect(self._on_task_failed)
@@ -411,6 +444,7 @@ class UuidBackend(QObject):
         structure, summaries, logs = result
         for level, message in logs:
             self.logMessage.emit(message, level)
+        self._set_busy(False)
         self.analyzed.emit(structure, summaries)
 
     @Slot(object)
@@ -418,12 +452,14 @@ class UuidBackend(QObject):
         success, changed, message, logs = result
         for level, text in logs:
             self.logMessage.emit(text, level)
+        self._set_busy(False)
         self.finished.emit(success, changed, message)
 
     @Slot(object)
     def _on_task_failed(self, failure: object) -> None:
         exception = getattr(failure, "exception", failure)
         LOGGER.error("UUID 后台任务失败: %s", exception, exc_info=True)
+        self._set_busy(False)
         self.finished.emit(False, 0, f"UUID 操作失败:{exception}")
 
 

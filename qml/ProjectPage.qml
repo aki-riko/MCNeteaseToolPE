@@ -15,6 +15,9 @@ Item {
     property string projectKind: ""
     property bool hasResult: false
     property bool passed: false
+    property bool uuidOnlyRequested: false
+    readonly property bool uuidBusy: backend !== null && backend.uuidBackend !== null
+                                     && backend.uuidBackend.busy
     property bool processingFailed: false
     property int errorCount: 0
     property int warningCount: 0
@@ -413,22 +416,37 @@ Item {
                         wrapMode: Text.WordWrap
                     }
 
-                    Button {
-                        objectName: "oneClickRunButton"
-                        width: page.busy && parent ? parent.width : implicitWidth
-                        clip: true
-                        contentAlignment: Enums.button.align_left
-                        text: qsTr("一键处理并审核")
-                        loading: page.busy
-                        loadingText: page.elideProgressStatus(
-                                         backend ? backend.status : "",
-                                         width - iconSize - Enums.spacing.s
-                                         - Enums.spacing.m * 2)
-                        style: Enums.button.style_primary
-                        enabled: page.projectDir !== "" && backend !== null
-                        onClicked: {
-                            page.clearResult()
-                            backend.run(page.projectDir)
+                    // 一键处理与“更换 UUID”并排；一键执行时只显示原按钮，保持原宽度语义。
+                    Row {
+                        width: parent ? parent.width : 0
+                        spacing: Enums.spacing.m
+
+                        Button {
+                            objectName: "oneClickRunButton"
+                            width: page.busy && parent ? parent.width : implicitWidth
+                            clip: true
+                            contentAlignment: Enums.button.align_left
+                            text: qsTr("一键处理并审核")
+                            loading: page.busy
+                            loadingText: page.elideProgressStatus(
+                                             backend ? backend.status : "",
+                                             width - iconSize - Enums.spacing.s
+                                             - Enums.spacing.m * 2)
+                            style: Enums.button.style_primary
+                            enabled: page.projectDir !== "" && backend !== null
+                            onClicked: {
+                                page.clearResult()
+                                backend.run(page.projectDir)
+                            }
+                        }
+
+                        // 独立更换 UUID：不跑清理与审核，直接重写现有 manifest 的 UUID。
+                        Button {
+                            objectName: "regenerateUuidsButton"
+                            text: qsTr("更换 UUID")
+                            visible: !page.busy && !page.uuidBusy
+                            enabled: page.projectDir !== "" && backend !== null
+                            onClicked: uuidConfirmDialog.open()
                         }
                     }
                 }
@@ -715,6 +733,43 @@ Item {
         interval: 1
         repeat: true
         onTriggered: page.appendIssueBatch()
+    }
+
+    ConfirmDialog {
+        id: uuidConfirmDialog
+        parent: page
+        objectName: "regenerateUuidsConfirmDialog"
+        level: Enums.statusLevel.warning
+        title: qsTr("更换 UUID")
+        message: qsTr("将重新生成工程内所有资源包/行为包的 UUID，并同步依赖引用与地图绑定。\n"
+                      + "此操作直接覆盖现有 manifest，无法撤销，请确认工程已备份。")
+        confirmText: qsTr("更换")
+        cancelText: qsTr("取消")
+        onConfirmed: {
+            page.uuidOnlyRequested = true
+            backend.uuidBackend.generate(page.projectDir)
+        }
+    }
+
+    Toast {
+        id: uuidToast
+        parent: page
+        severity: "info"
+        closable: false
+        duration: 4000
+        position: Enums.notification.posBottom
+        z: 99
+    }
+
+    Connections {
+        target: page.backend && page.backend.uuidBackend
+                ? page.backend.uuidBackend : null
+        function onFinished(success, _changed, message) {
+            // 只有独立按钮发起的操作才用 Toast 提示；一键流程沿用原有日志与结果卡。
+            if (!page.uuidOnlyRequested) return
+            page.uuidOnlyRequested = false
+            uuidToast.show(message, success ? "success" : "error")
+        }
     }
 
     ListModel { id: issueModel }
