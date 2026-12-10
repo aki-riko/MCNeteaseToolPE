@@ -446,7 +446,10 @@ Item {
                             text: qsTr("更换 UUID")
                             visible: !page.busy && !page.uuidBusy
                             enabled: page.projectDir !== "" && backend !== null
-                            onClicked: uuidConfirmDialog.open()
+                            onClicked: {
+                                page.uuidOnlyRequested = true
+                                backend.uuidBackend.generate(page.projectDir)
+                            }
                         }
                     }
                 }
@@ -735,29 +738,16 @@ Item {
         onTriggered: page.appendIssueBatch()
     }
 
-    ConfirmDialog {
-        id: uuidConfirmDialog
-        parent: page
-        objectName: "regenerateUuidsConfirmDialog"
-        level: Enums.statusLevel.warning
-        title: qsTr("更换 UUID")
-        message: qsTr("将重新生成工程内所有资源包/行为包的 UUID，并同步依赖引用与地图绑定。\n"
-                      + "此操作直接覆盖现有 manifest，无法撤销，请确认工程已备份。")
-        confirmText: qsTr("更换")
-        cancelText: qsTr("取消")
-        onConfirmed: {
-            page.uuidOnlyRequested = true
-            backend.uuidBackend.generate(page.projectDir)
-        }
-    }
-
     Toast {
         id: uuidToast
         parent: page
+        title: ""
+        message: ""
         severity: "info"
         closable: false
         duration: 4000
-        position: Enums.notification.posBottom
+        // 页面内侧右上角，不使用桌面通知。
+        position: Enums.notification.posTopRight
         z: 99
     }
 
@@ -768,6 +758,8 @@ Item {
             // 只有独立按钮发起的操作才用 Toast 提示；一键流程沿用原有日志与结果卡。
             if (!page.uuidOnlyRequested) return
             page.uuidOnlyRequested = false
+            uuidToast.title = success ? qsTr("UUID 已更换") : qsTr("UUID 更换失败")
+            uuidToast.message = message
             uuidToast.show(message, success ? "success" : "error")
         }
     }

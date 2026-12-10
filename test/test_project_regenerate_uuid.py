@@ -21,26 +21,29 @@ def test_regenerate_uuid_button_sits_next_to_one_click_run() -> None:
     assert 'objectName: "oneClickRunButton"' in source
     assert 'objectName: "regenerateUuidsButton"' in source
     assert 'text: qsTr("更换 UUID")' in source
-    assert "onClicked: uuidConfirmDialog.open()" in source
+    assert "onClicked: uuidConfirmDialog.open()" not in source
+    assert "page.uuidOnlyRequested = true" in source
     # 一键流程进行中或 UUID 任务执行中不再显示独立入口。
     assert "visible: !page.busy && !page.uuidBusy" in source
 
 
-def test_regenerate_uuid_requires_confirmation() -> None:
+def test_regenerate_uuid_runs_immediately_without_confirmation() -> None:
     source = _source()
 
-    assert 'objectName: "regenerateUuidsConfirmDialog"' in source
-    assert 'title: qsTr("更换 UUID")' in source
-    assert "无法撤销" in source
+    assert "uuidConfirmDialog" not in source
+    assert "ConfirmDialog {" not in source
     assert "page.uuidOnlyRequested = true" in source
     assert "backend.uuidBackend.generate(page.projectDir)" in source
 
 
-def test_regenerate_uuid_result_uses_toast_without_touching_audit_result() -> None:
+def test_regenerate_uuid_result_uses_titled_toast_top_right() -> None:
     source = _source()
 
     assert "target: page.backend && page.backend.uuidBackend" in source
     assert "if (!page.uuidOnlyRequested) return" in source
+    assert 'uuidToast.title = success ? qsTr("UUID 已更换") : qsTr("UUID 更换失败")' in source
+    assert "uuidToast.message = message" in source
+    assert "position: Enums.notification.posTopRight" in source
     assert 'uuidToast.show(message, success ? "success" : "error")' in source
     # 独立操作不得复用审核结果状态。
     assert "page.hasResult = true" not in source.split("function onFinished(success, _changed, message)")[1]
