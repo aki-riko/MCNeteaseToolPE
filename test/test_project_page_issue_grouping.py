@@ -163,7 +163,7 @@ assert rows[2]["rows"][0]["severity"] == "warning", rows[2]["rows"][0]
 # 完整差异值随行保留。
 assert len(rows[0]["summaryText"]) < 40, rows[0]
 assert rows[0]["summaryText"].startswith("320000"), rows[0]
-assert len(rows[2]["summaryText"]) <= 80, rows[2]
+assert len(rows[2]["summaryText"]) <= 161, rows[2]
 assert any(item["detail"].endswith("真实玩法中确认。") for item in rows[2]["rows"]), rows[2]
 
 key = rows[0]["key"]
@@ -234,11 +234,10 @@ def test_project_page_merges_same_kind_issues() -> None:
         "content: model.summaryText",
         # 分隔线只画在两项之间，最后一项后面不留线。
         "visible: index < issueGroupExpander.groupRows.length - 1",
-        # 头部标题/摘要按像素宽度省略：引擎头部的两个 Label 都没有宽度约束。
-        "readonly property int issueHeadingMaxWidth: 380",
-        "readonly property int issueSummaryMaxWidth: 440",
-        "issueHeadingMetrics.elidedText(",
-        "issueSummaryMetrics.elidedText(text, Text.ElideRight, issueSummaryMaxWidth)",
+        # 头部标题/摘要交给引擎折行；标题完整显示，摘要保留字符上限防止头部过高。
+        "readonly property int maxIssueSummaryChars: 160",
+        "text.length > page.maxIssueSummaryChars",
+        "group.headingText = group.codeName",
         "function summarizedIssueDetail(details)",
         # 合并后仍保留原始条目总数，错误/警告计数不因合并而改变。
         "totalIssueCount = (issues || []).length",

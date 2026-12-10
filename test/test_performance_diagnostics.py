@@ -9,6 +9,7 @@ from pathlib import Path
 from PySide6.QtCore import QCoreApplication, QObject, Signal
 
 from src.performance_backend import (
+    _sample_process_task,
     CPU_PROFILE_SNIPPET,
     MAX_HISTORY_SAMPLES,
     MEMORY_PROFILE_SNIPPET,
@@ -84,6 +85,52 @@ class _FakeSampler:
 class _FakeTaskHandle(QObject):
     succeeded = Signal(object)
     failed = Signal(object)
+
+
+class _FakePoolCall:
+    """一次 run_in_pool 提交记录，由测试显式驱动结果。"""
+
+    def __init__(
+        self,
+        operation,
+        arguments: tuple[object, ...],
+        keyword_arguments: dict[str, object],
+    ) -> None:
+        self.operation = operation
+        self.arguments = arguments
+        self.keyword_arguments = keyword_arguments
+        self.handle = _FakeTaskHandle()
+
+
+class _FakePool:
+    """确定性线程池替身：只记录提交，不启动真实线程。"""
+
+    def __init__(self) -> None:
+        self.calls: list[_FakePoolCall] = []
+
+    def __call__(self, operation, *arguments, **keyword_arguments):
+        call = _FakePoolCall(operation, arguments, keyword_arguments)
+        self.calls.append(call)
+        return call.handle
+
+    @property
+    def sample_calls(self) -> list[_FakePoolCall]:
+        return [call for call in self.calls if call.operation is _sample_process_task]
+
+    @property
+    def non_sample_calls(self) -> list[_FakePoolCall]:
+        return [call for call in self.calls if call.operation is not _sample_process_task]
+
+
+def _complete_sample_call(call: _FakePoolCall) -> None:
+    """执行一次采样池任务并显式回传结果，不依赖真实线程池时序。"""
+
+    try:
+        result = call.operation(*call.arguments, **call.keyword_arguments)
+    except Exception as error:  # noqa: BLE001 - 测试显式回传失败
+        call.handle.failed.emit(error)
+        return
+    call.handle.succeeded.emit(result)
 
 
 class _FakeClock:
@@ -244,15 +291,22 @@ def test_auto_discovery_prefers_candidate_with_all_tools(tmp_path: Path) -> None
     assert discovery["tools"]["airperf"]["available"] is True
 
 
-def test_backend_samples_process_and_caps_history(tmp_path: Path) -> None:
+def test_backend_samples_process_and_caps_history(monkeypatch, tmp_path: Path) -> None:
     _application()
     root = tmp_path / "MCStudio"
     _create_tool_tree(root)
     sampler = _FakeSampler()
+    pool = _FakePool()
+    monkeypatch.setattr("prismqml.run_in_pool", pool)
     backend = PerformanceBackend(locator=_FakeLocator(root), sampler=sampler)
 
     backend.refresh()
     backend.startMonitoring()
+    # 首次 reset/sample 必须作为同一个池任务提交，并由测试显式回传。
+    first_sample = pool.sample_calls[0]
+    assert first_sample.arguments[1] == 42
+    assert first_sample.arguments[3] is True
+    _complete_sample_call(first_sample)
     for _index in range(MAX_HISTORY_SAMPLES + 5):
         backend._sample_selected_process()
 
@@ -305,8 +359,8 @@ def test_unified_monitoring_stops_after_current_window_and_combines_system_metri
     monkeypatch, tmp_path: Path
 ) -> None:
     _application()
-    handle = _FakeTaskHandle()
-    monkeypatch.setattr("prismqml.run_in_pool", lambda _operation, *_args: handle)
+    pool = _FakePool()
+    monkeypatch.setattr("prismqml.run_in_pool", pool)
     backend = PerformanceBackend(
         locator=_FakeLocator(tmp_path),
         sampler=_FakeSampler(),
@@ -316,6 +370,8 @@ def test_unified_monitoring_stops_after_current_window_and_combines_system_metri
     backend.refresh()
 
     backend.startUnifiedMonitoring()
+    assert pool.sample_calls[0].arguments[3] is True
+    _complete_sample_call(pool.sample_calls[0])
     active = backend.state
     assert active["unifiedMonitoring"] is True
     assert active["monitoring"] is True
@@ -327,7 +383,8 @@ def test_unified_monitoring_stops_after_current_window_and_combines_system_metri
     assert stopping["monitoring"] is False
     assert stopping["unifiedMonitoring"] is True
     assert stopping["tracy"]["stopRequested"] is True
-    handle.succeeded.emit(_tracy_capture_payload())
+    assert len(pool.non_sample_calls) == 1
+    pool.non_sample_calls[0].handle.succeeded.emit(_tracy_capture_payload())
 
     state = backend.state
     metrics = {
@@ -345,8 +402,8 @@ def test_unified_monitoring_aggregates_direct_airperf_lifecycle_and_report(
     monkeypatch, tmp_path: Path
 ) -> None:
     _application()
-    handle = _FakeTaskHandle()
-    monkeypatch.setattr("prismqml.run_in_pool", lambda _operation, *_args: handle)
+    pool = _FakePool()
+    monkeypatch.setattr("prismqml.run_in_pool", pool)
     airperf = _FakeAirPerfMonitor()
     backend = PerformanceBackend(
         locator=_FakeLocator(tmp_path),
@@ -362,7 +419,8 @@ def test_unified_monitoring_aggregates_direct_airperf_lifecycle_and_report(
     assert backend.state["airperf"]["active"] is True
 
     backend.stopUnifiedMonitoring()
-    handle.succeeded.emit(_tracy_capture_payload())
+    assert len(pool.non_sample_calls) == 1
+    pool.non_sample_calls[0].handle.succeeded.emit(_tracy_capture_payload())
     metrics = {
         item["label"]: item["value"]
         for item in backend.state["tracy"]["report"]["metrics"]
@@ -376,14 +434,8 @@ def test_default_auto_monitoring_waits_for_new_process_after_manual_stop(
     monkeypatch, tmp_path: Path
 ) -> None:
     _application()
-    handles = [_FakeTaskHandle(), _FakeTaskHandle()]
-    scheduled: list[tuple[object, ...]] = []
-
-    def fake_run_in_pool(_operation, *arguments):
-        scheduled.append(arguments)
-        return handles[len(scheduled) - 1]
-
-    monkeypatch.setattr("prismqml.run_in_pool", fake_run_in_pool)
+    pool = _FakePool()
+    monkeypatch.setattr("prismqml.run_in_pool", pool)
     sampler = _FakeSampler()
     sampler.processes = []
     backend = PerformanceBackend(
@@ -399,13 +451,15 @@ def test_default_auto_monitoring_waits_for_new_process_after_manual_stop(
     sampler.processes = [ProcessDescriptor(84, "ModPC.exe")]
     backend.refreshPerformanceTarget()
     assert backend.state["unifiedMonitoring"] is True
-    assert scheduled == [(10, "", 25)]
+    assert [call.arguments for call in pool.non_sample_calls] == [(10, "", 25)]
+    assert pool.sample_calls[0].arguments[3] is True
+    _complete_sample_call(pool.sample_calls[0])
 
     backend.stopUnifiedMonitoring()
-    handles[0].succeeded.emit(_tracy_capture_payload())
+    pool.non_sample_calls[0].handle.succeeded.emit(_tracy_capture_payload())
     backend.refreshPerformanceTarget()
     assert backend.state["unifiedMonitoring"] is False
-    assert len(scheduled) == 1
+    assert len(pool.non_sample_calls) == 1
 
     sampler.processes = []
     backend.refreshPerformanceTarget()
@@ -413,14 +467,14 @@ def test_default_auto_monitoring_waits_for_new_process_after_manual_stop(
     backend.refreshPerformanceTarget()
     assert backend.state["selectedPid"] == 85
     assert backend.state["unifiedMonitoring"] is True
-    assert len(scheduled) == 2
+    assert len(pool.non_sample_calls) == 2
 
     sampler.processes = []
     sampler.sample_error = ProcessLookupError("进程已退出")
     backend._sample_selected_process()
     assert backend.state["monitoring"] is False
     assert backend.state["tracy"]["stopRequested"] is True
-    handles[1].succeeded.emit(_tracy_capture_payload())
+    pool.non_sample_calls[1].handle.succeeded.emit(_tracy_capture_payload())
     assert backend.state["unifiedMonitoring"] is False
 
 
@@ -429,16 +483,11 @@ def test_auto_monitoring_delays_professional_collectors_until_target_is_stable(
 ) -> None:
     """回归 05:51：MC/Tracy 刚出现时不得立即启动 aphost 或 Tracy 抓取。"""
     _application()
-    handle = _FakeTaskHandle()
-    scheduled: list[tuple[object, ...]] = []
+    pool = _FakePool()
     clock = _FakeClock()
     airperf = _FakeAirPerfMonitor()
 
-    def fake_run_in_pool(_operation, *arguments):
-        scheduled.append(arguments)
-        return handle
-
-    monkeypatch.setattr("prismqml.run_in_pool", fake_run_in_pool)
+    monkeypatch.setattr("prismqml.run_in_pool", pool)
     sampler = _FakeSampler()
     sampler.processes = []
     backend = PerformanceBackend(
@@ -457,19 +506,20 @@ def test_auto_monitoring_delays_professional_collectors_until_target_is_stable(
     assert backend.state["monitoring"] is False
     assert backend.state["tracy"]["continuousActive"] is False
     assert airperf.start_calls == []
-    assert scheduled == []
+    assert pool.calls == []
 
     clock.value = 19.9
     backend.refreshPerformanceTarget()
     assert backend.state["tracy"]["continuousActive"] is False
     assert airperf.start_calls == []
-    assert scheduled == []
+    assert pool.calls == []
 
     clock.value = 20.0
     backend.refreshPerformanceTarget()
     assert backend.state["tracy"]["continuousActive"] is True
     assert airperf.start_calls == [(tmp_path, 84, "ModPC.exe")]
-    assert scheduled == [(10, "", 25)]
+    assert [call.arguments for call in pool.non_sample_calls] == [(10, "", 25)]
+    assert pool.sample_calls[0].arguments[3] is True
 
 
 def test_auto_monitoring_discovers_airperf_without_opening_performance_page(
@@ -478,11 +528,9 @@ def test_auto_monitoring_discovers_airperf_without_opening_performance_page(
     """回归真实世界：未打开性能页时也必须自动定位并启动 aphost。"""
 
     _application()
-    handle = _FakeTaskHandle()
+    pool = _FakePool()
     airperf = _FakeAirPerfMonitor()
-    monkeypatch.setattr(
-        "prismqml.run_in_pool", lambda _operation, *_arguments: handle
-    )
+    monkeypatch.setattr("prismqml.run_in_pool", pool)
     backend = PerformanceBackend(
         locator=_FakeLocator(tmp_path),
         sampler=_FakeSampler(),
@@ -503,19 +551,14 @@ def test_auto_monitoring_restarts_stability_window_after_tracy_disconnect(
     monkeypatch, tmp_path: Path
 ) -> None:
     _application()
-    handle = _FakeTaskHandle()
-    scheduled: list[tuple[object, ...]] = []
+    pool = _FakePool()
     clock = _FakeClock()
     reachable = True
 
     def tracy_probe() -> dict[str, object]:
         return {**_reachable_tracy_probe(), "reachable": reachable}
 
-    def fake_run_in_pool(_operation, *arguments):
-        scheduled.append(arguments)
-        return handle
-
-    monkeypatch.setattr("prismqml.run_in_pool", fake_run_in_pool)
+    monkeypatch.setattr("prismqml.run_in_pool", pool)
     backend = PerformanceBackend(
         locator=_FakeLocator(tmp_path),
         sampler=_FakeSampler(),
@@ -536,27 +579,23 @@ def test_auto_monitoring_restarts_stability_window_after_tracy_disconnect(
     clock.value = 39.9
     backend.refreshPerformanceTarget()
     assert backend.state["unifiedMonitoring"] is False
-    assert scheduled == []
+    assert pool.calls == []
 
     clock.value = 40.0
     backend.refreshPerformanceTarget()
     assert backend.state["unifiedMonitoring"] is True
-    assert scheduled == [(10, "", 25)]
+    assert [call.arguments for call in pool.non_sample_calls] == [(10, "", 25)]
+    assert pool.sample_calls[0].arguments[3] is True
 
 
 def test_auto_monitoring_stops_all_collectors_and_blocks_pid_after_tracy_failure(
     monkeypatch, tmp_path: Path
 ) -> None:
     _application()
-    handle = _FakeTaskHandle()
-    scheduled: list[tuple[object, ...]] = []
+    pool = _FakePool()
     airperf = _FakeAirPerfMonitor()
 
-    def fake_run_in_pool(_operation, *arguments):
-        scheduled.append(arguments)
-        return handle
-
-    monkeypatch.setattr("prismqml.run_in_pool", fake_run_in_pool)
+    monkeypatch.setattr("prismqml.run_in_pool", pool)
     backend = PerformanceBackend(
         locator=_FakeLocator(tmp_path),
         sampler=_FakeSampler(),
@@ -568,14 +607,15 @@ def test_auto_monitoring_stops_all_collectors_and_blocks_pid_after_tracy_failure
     backend.refresh()
     backend.refreshPerformanceTarget()
     assert backend.state["unifiedMonitoring"] is True
+    assert pool.sample_calls[0].arguments[3] is True
 
-    handle.failed.emit(RuntimeError("Instrumentation failure"))
+    pool.non_sample_calls[0].handle.failed.emit(RuntimeError("Instrumentation failure"))
     backend.refreshPerformanceTarget()
 
     assert backend.state["unifiedMonitoring"] is False
     assert backend.state["monitoring"] is False
     assert backend.state["airperf"]["active"] is False
-    assert len(scheduled) == 1
+    assert len(pool.non_sample_calls) == 1
 
 
 def test_backend_launches_only_discovered_official_tools(tmp_path: Path) -> None:
@@ -664,10 +704,14 @@ def test_backend_requires_a_selected_process_before_monitoring(tmp_path: Path) -
     assert "请先启动并选择" in str(results[-1]["message"])
 
 
-def test_sampling_process_exit_stops_timer_and_refreshes_processes(tmp_path: Path) -> None:
+def test_sampling_process_exit_stops_timer_and_refreshes_processes(
+    monkeypatch, tmp_path: Path
+) -> None:
     _application()
     sampler = _FakeSampler()
     sampler.sample_error = ProcessLookupError("进程已退出")
+    pool = _FakePool()
+    monkeypatch.setattr("prismqml.run_in_pool", pool)
     results: list[dict[str, object]] = []
     backend = PerformanceBackend(locator=_FakeLocator(tmp_path), sampler=sampler)
     backend.result.connect(results.append)
@@ -675,6 +719,8 @@ def test_sampling_process_exit_stops_timer_and_refreshes_processes(tmp_path: Pat
     sampler.processes = []
 
     backend.startMonitoring()
+    assert pool.sample_calls[0].arguments[3] is True
+    _complete_sample_call(pool.sample_calls[0])
 
     assert backend.state["monitoring"] is False
     assert backend.state["selectedPid"] == 0
@@ -684,14 +730,19 @@ def test_sampling_process_exit_stops_timer_and_refreshes_processes(tmp_path: Pat
     assert "目标进程已退出" in str(results[-1]["message"])
 
 
-def test_refresh_process_exit_stops_monitoring_as_success(tmp_path: Path) -> None:
+def test_refresh_process_exit_stops_monitoring_as_success(
+    monkeypatch, tmp_path: Path
+) -> None:
     _application()
     sampler = _FakeSampler()
+    pool = _FakePool()
+    monkeypatch.setattr("prismqml.run_in_pool", pool)
     results: list[dict[str, object]] = []
     backend = PerformanceBackend(locator=_FakeLocator(tmp_path), sampler=sampler)
     backend.result.connect(results.append)
     backend.refresh()
     backend.startMonitoring()
+    assert pool.sample_calls[0].arguments[3] is True
     sampler.processes = []
 
     backend.refresh()
@@ -703,16 +754,22 @@ def test_refresh_process_exit_stops_monitoring_as_success(tmp_path: Path) -> Non
     assert "目标进程已退出" in str(results[-1]["message"])
 
 
-def test_sampling_error_for_live_process_remains_failure(tmp_path: Path) -> None:
+def test_sampling_error_for_live_process_remains_failure(
+    monkeypatch, tmp_path: Path
+) -> None:
     _application()
     sampler = _FakeSampler()
     sampler.sample_error = OSError("拒绝访问")
+    pool = _FakePool()
+    monkeypatch.setattr("prismqml.run_in_pool", pool)
     results: list[dict[str, object]] = []
     backend = PerformanceBackend(locator=_FakeLocator(tmp_path), sampler=sampler)
     backend.result.connect(results.append)
     backend.refresh()
 
     backend.startMonitoring()
+    assert pool.sample_calls[0].arguments[3] is True
+    _complete_sample_call(pool.sample_calls[0])
 
     assert backend.state["monitoring"] is False
     assert backend.state["selectedPid"] == 42
@@ -726,13 +783,11 @@ def test_automatic_refresh_detects_process_exit_while_monitoring(
     """回归真实世界：进程退出后不得因正在采样而跳过进程清单校验。"""
 
     _application()
-    handle = _FakeTaskHandle()
+    pool = _FakePool()
     sampler = _FakeSampler()
     airperf = _FakeAirPerfMonitor()
     results: list[dict[str, object]] = []
-    monkeypatch.setattr(
-        "prismqml.run_in_pool", lambda _operation, *_arguments: handle
-    )
+    monkeypatch.setattr("prismqml.run_in_pool", pool)
     backend = PerformanceBackend(
         locator=_FakeLocator(tmp_path),
         sampler=sampler,
@@ -744,6 +799,7 @@ def test_automatic_refresh_detects_process_exit_while_monitoring(
     backend.result.connect(results.append)
     backend.refreshPerformanceTarget()
     assert backend.state["unifiedMonitoring"] is True
+    assert pool.sample_calls[0].arguments[3] is True
 
     sampler.processes = []
     backend.refreshPerformanceTarget()
@@ -754,7 +810,7 @@ def test_automatic_refresh_detects_process_exit_while_monitoring(
     assert stopping["airperf"]["active"] is False
     assert results[-1]["success"] is True
     assert "目标进程已退出" in str(results[-1]["message"])
-    handle.succeeded.emit(_tracy_capture_payload())
+    pool.non_sample_calls[0].handle.succeeded.emit(_tracy_capture_payload())
     finished = backend.state
     assert finished["selectedPid"] == 0
     assert finished["unifiedMonitoring"] is False
@@ -762,14 +818,19 @@ def test_automatic_refresh_detects_process_exit_while_monitoring(
     assert finished["tracy"]["report"]["tone"] == "info"
 
 
-def test_refresh_enumeration_error_preserves_active_target(tmp_path: Path) -> None:
+def test_refresh_enumeration_error_preserves_active_target(
+    monkeypatch, tmp_path: Path
+) -> None:
     _application()
     sampler = _FakeSampler()
+    pool = _FakePool()
+    monkeypatch.setattr("prismqml.run_in_pool", pool)
     results: list[dict[str, object]] = []
     backend = PerformanceBackend(locator=_FakeLocator(tmp_path), sampler=sampler)
     backend.result.connect(results.append)
     backend.refresh()
     backend.startMonitoring()
+    assert pool.sample_calls[0].arguments[3] is True
     sampler.list_error = OSError("快照失败")
 
     backend.refresh()

@@ -304,6 +304,11 @@ Item {
                     { "key": "nbt", "text": qsTr("Level.dat NBT") },
                     { "key": "db", "text": qsTr("世界数据库") }
                 ]
+                // PrismQML 0.9 起选择类控件为受控型：点击只发 itemClicked，
+                // 索引必须由宿主回写，否则点击不会切换 NBT / 世界数据库。
+                onItemClicked: function(index) {
+                    dataSelector.currentIndex = index
+                }
             }
             Item { Layout.fillWidth: true }
             LineEdit {

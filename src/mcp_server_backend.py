@@ -22,11 +22,13 @@ from PySide6.QtCore import (
     Slot,
 )
 from prismqml import get_clipboard_helper
+import shiboken6
 
 from .config import (
     MCP_HOST,
     MCP_PATH,
     MCP_PORT,
+    MCP_START_TIMEOUT_MS,
     MCP_STOP_TIMEOUT_MS,
 )
 from .mcp_server import (
@@ -104,6 +106,9 @@ class McpServerBackend(QObject):
         self._status = "等待程序自动启动 MCP 服务器"
         self._stdout_buffer = bytearray()
         self._stderr_buffer = bytearray()
+        # 一次性定时器句柄：取消时必须能停掉，避免回调晚于进程销毁
+        self._start_timer: QTimer | None = None
+        self._stop_timer: QTimer | None = None
         application = QCoreApplication.instance()
         if application is not None:
             application.aboutToQuit.connect(self._shutdown_now)
@@ -192,6 +197,9 @@ class McpServerBackend(QObject):
         self._set_status(f"正在启动：{endpoint}")
         self.logMessage.emit(f"启动 MCP 服务器：{endpoint}", "info")
         process.start()
+        if self._process is process:
+            # 启动后武装一次性超时计时器，等待就绪 marker
+            self._arm_start_timer()
 
     @staticmethod
     def _process_environment() -> QProcessEnvironment:
@@ -237,6 +245,7 @@ class McpServerBackend(QObject):
 
     def _handle_stderr_line(self, line: str) -> None:
         if UVICORN_READY_MARKER in line:
+            self._cancel_start_timer()
             self._set_state(starting=False, running=True)
             self._set_status("MCP 服务器正在运行")
             self.logMessage.emit("MCP 服务器已就绪", "success")
@@ -249,15 +258,86 @@ class McpServerBackend(QObject):
         process = self._process
         if process is None or process.state() == QProcess.ProcessState.NotRunning:
             return
+        self._cancel_start_timer()
         self._stop_requested = True
         self._set_status("正在停止 MCP 服务器")
         process.terminate()
-        QTimer.singleShot(MCP_STOP_TIMEOUT_MS, lambda: self._kill_if_running(process))
+        self._arm_stop_timer(process)
 
-    @staticmethod
-    def _kill_if_running(process: QProcess) -> None:
+    def _arm_stop_timer(self, process: QProcess) -> None:
+        """终止后等待退出的兜底定时器；句柄保存在 self 上以便取消。"""
+        self._cancel_stop_timer()
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.timeout.connect(lambda: self._kill_if_running(process, timer))
+        self._stop_timer = timer
+        timer.start(MCP_STOP_TIMEOUT_MS)
+
+    def _cancel_stop_timer(self) -> None:
+        timer = self._stop_timer
+        self._stop_timer = None
+        if timer is not None:
+            timer.stop()
+            timer.deleteLater()
+
+    def _is_live_process(self, process: QProcess) -> bool:
+        """对象仍是当前进程，且底层 C++ 实例尚未被 Qt 释放。"""
+        return self._process is process and shiboken6.isValid(process)
+
+    def _kill_if_running(self, process: QProcess, timer: QTimer) -> None:
+        # 定时器已被取消或替换时直接退出，不再触碰可能已销毁的进程对象
+        if timer is not self._stop_timer:
+            return
+        self._stop_timer = None
+        timer.deleteLater()
+        if not self._is_live_process(process):
+            return
         if process.state() != QProcess.ProcessState.NotRunning:
+            LOGGER.warning("MCP 服务器未在 %s 毫秒内结束，强制终止", MCP_STOP_TIMEOUT_MS)
             process.kill()
+
+    def _arm_start_timer(self) -> None:
+        """启动就绪等待超时；就绪、退出或手动 stop 时取消。"""
+        self._cancel_start_timer()
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.timeout.connect(self._on_start_timeout)
+        self._start_timer = timer
+        timer.start(MCP_START_TIMEOUT_MS)
+
+    def _cancel_start_timer(self) -> None:
+        timer = self._start_timer
+        self._start_timer = None
+        if timer is not None:
+            timer.stop()
+            timer.deleteLater()
+
+    @Slot()
+    def _on_start_timeout(self) -> None:
+        timer = self._start_timer
+        self._start_timer = None
+        if timer is not None:
+            timer.deleteLater()
+        process = self._process
+        if process is None or not self._starting:
+            return
+        if not self._is_live_process(process):
+            return
+        self._stop_requested = True
+        LOGGER.warning("MCP 服务器启动超时（%s 毫秒），强制结束进程", MCP_START_TIMEOUT_MS)
+        # 先完成唯一一次结算，再结束进程：kill 可能同步触发 finished，
+        # 若先 kill 会把超时误结算成“已停止”。
+        self._settle_process(
+            "MCP 服务器启动超时：{0} 毫秒内未就绪，已结束进程；"
+            "请检查端口占用与启动日志后重试，"
+            "可通过环境变量 MCNETEASE_MCP_START_TIMEOUT_MS 调整超时".format(
+                MCP_START_TIMEOUT_MS
+            ),
+            "error",
+        )
+        if shiboken6.isValid(process):
+            if process.state() != QProcess.ProcessState.NotRunning:
+                process.kill()
 
     @Slot()
     def copyAccessPrompt(self) -> None:
@@ -295,13 +375,20 @@ class McpServerBackend(QObject):
         self._settle_process(f"MCP 服务器异常退出：{detail}", "error")
 
     def _settle_process(self, status: str, level: str) -> None:
+        self._cancel_start_timer()
+        self._cancel_stop_timer()
         process = self._process
         self._process = None
         self._set_state(starting=False, running=False)
         self._set_status(status)
         self.logMessage.emit(status, level)
-        if process is not None:
+        if process is None:
+            return
+        if process.state() == QProcess.ProcessState.NotRunning:
             process.deleteLater()
+        else:
+            # 进程仍在结束中：等 finished 后再销毁，避免 Qt 提示对象未结束
+            process.finished.connect(process.deleteLater)
 
     @Slot()
     def _shutdown_now(self) -> None:

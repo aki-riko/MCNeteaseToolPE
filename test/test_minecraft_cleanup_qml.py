@@ -63,7 +63,8 @@ def test_project_page_renders_archive_paths_as_reveal_links() -> None:
     assert 'objectName: "resultMessageText"' in source
     assert 'objectName: "pipelineArchiveLink"' in source
     assert 'objectName: "resultArchiveLink"' in source
-    assert source.count("type: Enums.label.type_hyperlink") == 2
+    # 两个“在文件夹中定位”链接 + 问题分组的“展开可见全部”链接（72564e5 起）。
+    assert source.count("type: Enums.label.type_hyperlink") == 3
     assert source.count("onClicked: backend.revealArchive()") == 2
     for forbidden in (
         "Text.StyledText",

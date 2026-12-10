@@ -117,8 +117,12 @@ def _sample_process_task(
     sampler: object,
     pid: int,
     sampler_lock: object,
+    reset_first: bool = False,
 ) -> ProcessSample:
+    # reset 与采样必须在同一把锁内串行完成，首次采样也不能回到 GUI 线程。
     with sampler_lock:  # type: ignore[union-attr]
+        if reset_first:
+            sampler.reset(pid)  # type: ignore[attr-defined]
         return sampler.sample(pid)  # type: ignore[attr-defined]
 
 
@@ -192,6 +196,7 @@ class PerformanceBackend(QObject):
         self._target_refresh_report_errors = False
         self._sample_handle: object | None = None
         self._sample_pending = False
+        self._sample_reset_requested = False
 
     def _initialize_monitors(
         self,
@@ -512,10 +517,10 @@ class PerformanceBackend(QObject):
             return False
         self._monitoring = True
         self._timer.start()
+        # 主线程只切换状态并提交任务，首次 reset 与采样由池线程完成。
+        self._sample_reset_requested = True
         self.stateChanged.emit()
-        with self._sampler_lock:
-            self._sampler.reset(self._selected_pid)
-        self._sample_selected_process()
+        self._schedule_process_sample()
         return self._monitoring
 
     @Slot()
@@ -626,6 +631,7 @@ class PerformanceBackend(QObject):
         self.stateChanged.emit()
 
     def _sample_selected_process(self) -> None:
+        """同步采样一次；仅供测试与兼容调用，生产周期采样走池任务。"""
         if not self._monitoring or self._sampler is None or not self._selected_pid:
             return
         try:
@@ -661,20 +667,10 @@ class PerformanceBackend(QObject):
         if self._sample_handle is not None:
             self._sample_pending = True
             return
-        from prismqml import run_in_pool
-
-        pid = self._selected_pid
-        try:
-            handle = run_in_pool(
-                _sample_process_task,
-                self._sampler,
-                pid,
-                self._sampler_lock,
-            )
-        except Exception as error:  # noqa: BLE001 - 调度失败必须停止采样
-            LOGGER.exception("后台进程采样启动失败")
-            self._stop_monitoring(f"目标进程不可用：{error}", success=False)
+        submission = self._submit_sample_task()
+        if submission is None:
             return
+        handle, pid, reset_first = submission
         self._sample_handle = handle
         handle.succeeded.connect(
             lambda result, task=handle, sample_pid=pid: self._on_sample_succeeded(
@@ -682,11 +678,33 @@ class PerformanceBackend(QObject):
             )
         )
         handle.failed.connect(
-            lambda failure, task=handle, sample_pid=pid: self._on_sample_failed(
-                task, sample_pid, failure
-            )
+            lambda failure, task=handle, sample_pid=pid, initial=reset_first:
+                self._on_sample_failed(task, sample_pid, initial, failure)
         )
         self.stateChanged.emit()
+
+    def _submit_sample_task(self) -> tuple[object, int, bool] | None:
+        """提交一次池采样任务；调度失败时在主线程结算监测状态。"""
+
+        from prismqml import run_in_pool
+
+        pid = self._selected_pid
+        reset_first = self._sample_reset_requested
+        try:
+            handle = run_in_pool(
+                _sample_process_task,
+                self._sampler,
+                pid,
+                self._sampler_lock,
+                reset_first,
+            )
+        except Exception as error:  # noqa: BLE001 - 调度失败必须停止采样
+            LOGGER.exception("后台进程采样启动失败")
+            self._sample_reset_requested = False
+            self._stop_monitoring(f"目标进程不可用：{error}", success=False)
+            return None
+        self._sample_reset_requested = False
+        return handle, pid, reset_first
 
     def _on_sample_succeeded(self, handle: object, pid: int, result: object) -> None:
         if handle is not self._sample_handle:
@@ -698,24 +716,42 @@ class PerformanceBackend(QObject):
             self.stateChanged.emit()
         self._drain_pending_sample()
 
-    def _on_sample_failed(self, handle: object, pid: int, failure: object) -> None:
+    def _on_sample_failed(
+        self, handle: object, pid: int, initial: bool, failure: object
+    ) -> None:
         if handle is not self._sample_handle:
             return
         self._sample_handle = None
         exception = getattr(failure, "exception", failure)
         LOGGER.warning("采样进程 PID %s 失败：%s", pid, exception)
         if self._monitoring and pid == self._selected_pid:
-            message = f"目标进程不可用：{exception}"
-            if self._tracy.continuous_active:
+            if initial:
+                self._handle_initial_sample_failure(pid, exception)
+            elif self._tracy.continuous_active:
                 self._stop_unified_monitoring(
-                    message + "，监测正在结束",
+                    f"目标进程不可用：{exception}，监测正在结束",
                     success=False,
                     manual=False,
                 )
             else:
-                self._stop_monitoring(message, success=False)
+                self._stop_monitoring(f"目标进程不可用：{exception}", success=False)
         self.stateChanged.emit()
         self._drain_pending_sample()
+
+    def _handle_initial_sample_failure(self, pid: int, error: object) -> None:
+        """首次采样失败沿用原同步分支：先复核进程清单再决定停止方式。"""
+        self._refresh_processes(report_errors=False)
+        available_pids = {item.pid for item in self._processes}
+        if pid not in available_pids:
+            return
+        if self._tracy.continuous_active:
+            self._stop_unified_monitoring(
+                f"目标进程不可用：{error}，监测正在结束",
+                success=False,
+                manual=False,
+            )
+            return
+        self._stop_monitoring(f"目标进程不可用：{error}", success=False)
 
     def _drain_pending_sample(self) -> None:
         if not self._sample_pending:

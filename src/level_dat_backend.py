@@ -363,7 +363,13 @@ class LevelDatBackend(QObject):
 
         self._reset_rows()
         self._set_busy(True)
-        handle = run_in_pool(load_level_dat_view, source)
+        try:
+            handle = run_in_pool(load_level_dat_view, source)
+        except Exception as error:  # noqa: BLE001 - 调度失败必须恢复界面状态
+            LOGGER.exception("level.dat 读取后台任务启动失败")
+            self._set_busy(False)
+            self.failed.emit(f"读取 level.dat 失败：{error}")
+            return
         self._task_handle = handle
         handle.succeeded.connect(self._on_loaded)
         handle.failed.connect(self._on_failed)
@@ -382,7 +388,13 @@ class LevelDatBackend(QObject):
         from prismqml import run_in_pool
 
         self._set_busy(True)
-        handle = run_in_pool(save_level_dat_edits, source, fingerprint, changes)
+        try:
+            handle = run_in_pool(save_level_dat_edits, source, fingerprint, changes)
+        except Exception as error:  # noqa: BLE001 - 调度失败必须恢复界面状态
+            LOGGER.exception("level.dat 保存后台任务启动失败")
+            self._set_busy(False)
+            self.failed.emit(f"保存 level.dat 失败：{error}")
+            return
         self._task_handle = handle
         handle.succeeded.connect(self._on_saved)
         handle.failed.connect(self._on_failed)
@@ -398,9 +410,15 @@ class LevelDatBackend(QObject):
         from prismqml import run_in_pool
 
         self._set_busy(True)
-        handle = run_in_pool(
-            save_extra_data_edits, source, expected_sequence, expected_fingerprint, changes
-        )
+        try:
+            handle = run_in_pool(
+                save_extra_data_edits, source, expected_sequence, expected_fingerprint, changes
+            )
+        except Exception as error:  # noqa: BLE001 - 调度失败必须恢复界面状态
+            LOGGER.exception("世界数据保存后台任务启动失败")
+            self._set_busy(False)
+            self.failed.emit(f"保存世界数据失败：{error}")
+            return
         self._task_handle = handle
         handle.succeeded.connect(self._on_extra_data_saved)
         handle.failed.connect(self._on_failed)
@@ -484,13 +502,20 @@ class LevelDatBackend(QObject):
             return
         from prismqml import run_in_pool
 
-        handle = run_in_pool(
-            filter_level_dat_rows,
-            self._filter.rows,
-            self._filter.query,
-            self._filter.changes,
-            generation,
-        )
+        try:
+            handle = run_in_pool(
+                filter_level_dat_rows,
+                self._filter.rows,
+                self._filter.query,
+                self._filter.changes,
+                generation,
+            )
+        except Exception as error:  # noqa: BLE001 - 调度失败必须反馈筛选失败
+            LOGGER.exception("level.dat 筛选后台任务启动失败")
+            if generation == self._filter.generation:
+                self._filter.handle = None
+                self.failed.emit(f"筛选 level.dat 数据失败：{error}")
+            return
         self._filter.handle = handle
         handle.succeeded.connect(self._on_filtered)
         handle.failed.connect(

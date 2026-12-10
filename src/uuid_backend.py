@@ -73,22 +73,53 @@ def _read_manifest(path: str) -> dict[str, object] | None:
     return document if isinstance(document, dict) else None
 
 
-def _write_json_atomic(path: str, document: object) -> None:
+def _discard_temp(path: str) -> None:
+    """删除临时文件，失败仅记录日志。"""
+    try:
+        os.unlink(path)
+    except OSError as cleanup_error:
+        LOGGER.warning("清理 UUID 临时文件失败 %s: %s", path, cleanup_error)
+
+
+def _write_temp(path: str, payload: str | bytes) -> str:
+    """把内容写入目标同目录的临时文件并落盘，返回临时路径。"""
     directory = os.path.dirname(path)
     fd, temporary = tempfile.mkstemp(prefix=".mcn_manifest_", suffix=".tmp", dir=directory)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            json.dump(document, handle, ensure_ascii=False, indent=4)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
+        if isinstance(payload, bytes):
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+        else:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+    except Exception:
+        _discard_temp(temporary)
+        raise
+    return temporary
+
+
+def _write_bytes_atomic(path: str, raw: bytes) -> None:
+    """用原始字节恢复目标文件。"""
+    temporary = _write_temp(path, raw)
+    try:
         os.replace(temporary, path)
     except Exception:
-        try:
-            os.unlink(temporary)
-        except OSError as cleanup_error:
-            LOGGER.warning("清理 UUID 临时文件失败 %s: %s", temporary, cleanup_error)
+        _discard_temp(temporary)
         raise
+
+
+def _document_text(document: object) -> str:
+    """按现有格式把文档序列化为 UTF-8 文本。"""
+    return json.dumps(document, ensure_ascii=False, indent=4) + "\n"
+
+
+def _stage_document(path: str, document: object) -> str:
+    """把文档写入同目录临时文件，返回临时路径。"""
+    return _write_temp(path, _document_text(document))
 
 
 def _manifest_version(document: dict[str, object], pack_name: str) -> list[int]:
@@ -201,29 +232,120 @@ def _rewrite_dependencies(document: dict[str, object], uuid_map: dict[str, str])
     document["dependencies"] = rewritten
 
 
-def _write_manifests(
-    pending: list[tuple[_Pack, dict[str, object]]],
+def _discard_staged(staged: list[tuple[str, str, str]]) -> None:
+    """删除尚未替换的临时文件。"""
+    for _path, temporary, _message in staged:
+        _discard_temp(temporary)
+
+
+def _stage_targets(
+    targets: list[tuple[str, object, str]],
     logs: list[tuple[str, str]],
-) -> int:
-    changed = 0
-    for pack, document in pending:
+) -> tuple[list[tuple[str, str, str]], str]:
+    """为全部目标写入同目录临时文件；失败时清理并返回失败路径。"""
+    staged: list[tuple[str, str, str]] = []
+    for path, document, message in targets:
         try:
-            _write_json_atomic(pack.manifest_path, document)
+            staged.append((path, _stage_document(path, document), message))
+        except Exception as error:
+            logs.append(("error", f"写入失败:{path} ({error})"))
+            _discard_staged(staged)
+            return [], path
+    return staged, ""
+
+
+def _read_original(path: str) -> bytes | None:
+    """读取目标文件原始字节；文件不存在时返回 None。"""
+    try:
+        with open(path, "rb") as handle:
+            return handle.read()
+    except FileNotFoundError:
+        return None
+
+
+def _read_originals(
+    staged: list[tuple[str, str, str]],
+    logs: list[tuple[str, str]],
+) -> tuple[dict[str, bytes | None], str]:
+    """在任何替换前读取原始内容，供失败回滚使用。"""
+    originals: dict[str, bytes | None] = {}
+    for path, _temporary, _message in staged:
+        try:
+            originals[path] = _read_original(path)
         except OSError as error:
-            logs.append(("error", f"写入失败:{pack.manifest_path} ({error})"))
-            continue
-        changed += 1
-        logs.append(("info", f"已更新:{pack.manifest_path}"))
-    return changed
+            logs.append(("error", f"读取原始文件失败:{path} ({error})"))
+            _discard_staged(staged)
+            return {}, path
+    return originals, ""
 
 
-def _write_world_bindings(
-    updates: list[tuple[str, list[dict[str, object]]]],
+def _restore_replaced(
+    paths: list[str],
+    originals: dict[str, bytes | None],
     logs: list[tuple[str, str]],
 ) -> None:
-    for path, document in updates:
-        _write_json_atomic(path, document)
-        logs.append(("info", f"已同步地图绑定:{path}"))
+    """逆序恢复已替换文件，并逐个记录回滚结果。"""
+    for path in reversed(paths):
+        try:
+            original = originals[path]
+            if original is None:
+                os.unlink(path)
+            else:
+                _write_bytes_atomic(path, original)
+        except Exception as error:
+            logs.append(("error", f"回滚失败:{path} ({error})"))
+            continue
+        logs.append(("warn", f"已回滚:{path}"))
+
+
+def _commit_staged(
+    staged: list[tuple[str, str, str]],
+    originals: dict[str, bytes | None],
+    logs: list[tuple[str, str]],
+) -> tuple[bool, str, int]:
+    """逐个替换暂存文件；任一失败则回滚已替换文件。"""
+    replaced: list[str] = []
+    for index, (path, temporary, message) in enumerate(staged):
+        try:
+            os.replace(temporary, path)
+        except Exception as error:
+            logs.append(("error", f"写入失败:{path} ({error})"))
+            _restore_replaced(replaced, originals, logs)
+            _discard_staged(staged[index:])
+            return False, path, len(replaced)
+        replaced.append(path)
+        logs.append(("info", message))
+    return True, "", len(replaced)
+
+
+def _write_documents_atomic(
+    targets: list[tuple[str, object, str]],
+    logs: list[tuple[str, str]],
+) -> tuple[bool, str, int]:
+    """先暂存全部文档再逐个替换；任一失败回滚全部已替换文件。"""
+    staged, failure = _stage_targets(targets, logs)
+    if failure:
+        return False, failure, 0
+    originals, failure = _read_originals(staged, logs)
+    if failure:
+        return False, failure, 0
+    return _commit_staged(staged, originals, logs)
+
+
+def _write_targets(
+    root: str,
+    pending: list[tuple[_Pack, dict[str, object]]],
+    map_project: bool,
+) -> list[tuple[str, object, str]]:
+    """收集 manifest 与世界绑定文件的写入目标及成功日志。"""
+    targets: list[tuple[str, object, str]] = [
+        (pack.manifest_path, document, f"已更新:{pack.manifest_path}")
+        for pack, document in pending
+    ]
+    if map_project:
+        for path, payload in _world_binding_updates(root, pending):
+            targets.append((path, payload, f"已同步地图绑定:{path}"))
+    return targets
 
 
 def _generate(root_dir: str) -> tuple[bool, int, str, list[tuple[str, str]]]:
@@ -245,12 +367,13 @@ def _generate(root_dir: str) -> tuple[bool, int, str, list[tuple[str, str]]]:
     map_project = is_map_project(root)
     if map_project and len(pending) != len(packs):
         return False, 0, "地图组件包 manifest 解析失败,未执行 UUID 重写", logs
-    world_updates = _world_binding_updates(root, pending) if map_project else []
 
-    changed = _write_manifests(pending, logs)
-    if map_project and changed != len(pending):
-        return False, changed, "地图组件包未全部写入,未同步 world 绑定", logs
-    _write_world_bindings(world_updates, logs)
+    targets = _write_targets(root, pending, map_project)
+    success, failed_path, rolled_back = _write_documents_atomic(targets, logs)
+    if not success:
+        detail = f"已回滚 {rolled_back} 个已替换文件" if rolled_back else "未修改任何文件"
+        return False, 0, f"写入失败:{failed_path},{detail}", logs
+    changed = len(pending)
     return changed > 0, changed, f"完成,共重写 {changed} 个 manifest 的 UUID", logs
 
 

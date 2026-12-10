@@ -27,30 +27,14 @@ Item {
     // 已展开的分组键（默认全部收起，点击 Expander 头部展开）。
     property var expandedIssueKeys: ({})
     readonly property int issueBatchSize: 24
-    // Expander 头部标题与副标题的像素宽度上限：头部是单行 Row，除两者之外还要给
-    // 间距和右侧展开按钮留位置，超过就会把头部横向撑出面板。
-    readonly property int issueHeadingMaxWidth: 380
-    readonly property int issueSummaryMaxWidth: 440
+    // 处理记录最多保留条数：超出后丢弃最早记录，避免长任务日志无限增长。
+    readonly property int logEntryLimit: 2000
     readonly property bool busy: backend ? backend.busy : false
 
     FontMetrics {
         id: progressStatusFontMetrics
         font.family: Enums.fontFamily
         font.pixelSize: Enums.typography.body
-    }
-
-    // Expander 头部是引擎内部的 Row：title 与 content 两个 Label 都没有宽度约束，
-    // 过长会把头部横向撑出面板，所以标题与摘要都按字体像素宽度预先省略。
-    FontMetrics {
-        id: issueHeadingMetrics
-        font.family: Enums.fontFamily
-        font.pixelSize: Enums.typography.body
-    }
-
-    FontMetrics {
-        id: issueSummaryMetrics
-        font.family: Enums.fontFamily
-        font.pixelSize: Enums.typography.caption
     }
 
     function urlToPath(url) {
@@ -138,22 +122,26 @@ Item {
         group.pathCount = allPaths.length
         group.moreText = group.count > allPaths.length
                           ? qsTr("展开可见全部 %1 项").arg(group.count) : ""
-        // 头部标题与副标题按像素宽度省略，避免把 Expander 头部横向撑出面板。
-        // 完整差异值随每一行显示，不丢信息。
-        group.headingText = issueHeadingMetrics.elidedText(
-                    group.codeName + " · " + group.title, Text.ElideRight,
-                    issueHeadingMaxWidth)
-                          + (group.count > 1
-                             ? qsTr("（合并 %1 项）").arg(group.count) : "")
+        // 头部标题与副标题不做预省略：Expander 的 wrapHeaderText 会把两者折行显示，
+        // 长文本不再被提前截断。完整差异值随每一行显示，不丢信息。
+        group.headingText = group.codeName + " · " + group.title
+                           + (group.count > 1
+                              ? qsTr("（合并 %1 项）").arg(group.count) : "")
         group.summaryText = summarizedIssueDetail(allDetails)
         return group
     }
+
+    // 摘要交给 Expander 头部折行，但保留字符上限，避免超长聚合把头部撑得过高。
+    // 完整差异值随每一行显示，不因头部摘要截断而丢信息。
+    readonly property int maxIssueSummaryChars: 160
 
     function summarizedIssueDetail(details) {
         if (details.length === 0) return ""
         var text = details.length === 1 ? details[0] : details.slice(0, 3).join("、")
         if (details.length > 3) text += qsTr(" 等 %1 个取值").arg(details.length)
-        return issueSummaryMetrics.elidedText(text, Text.ElideRight, issueSummaryMaxWidth)
+        if (text.length > page.maxIssueSummaryChars)
+            text = text.substring(0, page.maxIssueSummaryChars) + "…"
+        return text
     }
 
     // 某个分组是否已展开。
@@ -706,6 +694,10 @@ Item {
         target: page.backend
         function onLogMessage(text, level) {
             logModel.append({ "text": text, "level": level })
+            // 超出上限时从头部移除最早记录，保持日志时间顺序与外观不变。
+            var excess = logModel.count - page.logEntryLimit
+            for (var i = 0; i < excess; ++i)
+                logModel.remove(0)
         }
         function onFinished(passed, errors, warnings, issues, message) {
             page.hasResult = true

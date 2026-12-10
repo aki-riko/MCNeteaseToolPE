@@ -15,7 +15,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_PRISMQML_VERSION = "0.5.0.25"
+EXPECTED_PRISMQML_VERSION = "0.9.0.6"
 EXPECTED_MCP_TOOL_NAMES = {
     "process_project",
     "inspect_world_data",

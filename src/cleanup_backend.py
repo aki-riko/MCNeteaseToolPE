@@ -214,7 +214,14 @@ class CleanupBackend(QObject):
 
         self._set_busy(True)
         self.logMessage.emit(f"开始扫描:{_absolute(root_dir)}", "info")
-        handle = run_in_pool(_scan, root_dir)
+        try:
+            handle = run_in_pool(_scan, root_dir)
+        except Exception as error:  # noqa: BLE001 - 调度失败必须恢复界面状态
+            LOGGER.exception("扫描后台任务启动失败")
+            self._set_busy(False)
+            self.scanned.emit([], 0)
+            self.logMessage.emit(f"扫描失败:{error}", "error")
+            return
         self._task_handle = handle
         handle.succeeded.connect(self._on_scan_succeeded)
         handle.failed.connect(self._on_scan_failed)
@@ -228,7 +235,14 @@ class CleanupBackend(QObject):
 
         self._set_busy(True)
         self.logMessage.emit(f"开始清理:{_absolute(root_dir)}", "info")
-        handle = run_in_pool(_clean, root_dir)
+        try:
+            handle = run_in_pool(_clean, root_dir)
+        except Exception as error:  # noqa: BLE001 - 调度失败必须恢复界面状态
+            LOGGER.exception("清理后台任务启动失败")
+            self._set_busy(False)
+            self.logMessage.emit(f"清理失败:{error}", "error")
+            self.finished.emit(False, 0, 0, f"清理失败:{error}")
+            return
         self._task_handle = handle
         handle.succeeded.connect(self._on_clean_succeeded)
         handle.failed.connect(self._on_clean_failed)

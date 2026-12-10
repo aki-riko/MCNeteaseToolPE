@@ -74,6 +74,18 @@ def wait_for_scroll_position(flickable, expected, tolerance=4.0, timeout_ms=1500
         QTest.qWait(40)
     return current
 
+def wait_for_content_height_stable(flickable, timeout_ms=2000):
+    # 刷新前后等待内容重测稳定，避免在布局事务中途读取或比较滚动位置。
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    previous = None
+    while time.monotonic() < deadline:
+        current = float(flickable.property('contentHeight'))
+        if previous is not None and abs(current - previous) <= 0.5:
+            return current
+        previous = current
+        QTest.qWait(40)
+    return previous if previous is not None else 0.0
+
 def wait_for_capture_button(button, expected_text, timeout_ms=1500):
     deadline = time.monotonic() + timeout_ms / 1000.0
     while time.monotonic() < deadline:
@@ -225,7 +237,9 @@ main_max_y = main_flickable.property('contentHeight') - main_flickable.property(
 assert main_max_y > 0, (main_flickable.property('contentHeight'), main_flickable.property('height'))
 main_scroll.smoothScrollTo(main_max_y)
 QTest.qWait(600)
+wait_for_content_height_stable(main_flickable)
 position_before_refresh = main_flickable.property('contentY')
+height_before_refresh = main_flickable.property('contentHeight')
 refreshed_state = copy.deepcopy(ready_state)
 refreshed_state['report']['metrics'][2]['value'] = '60.1 次/秒'
 refreshed_state['report']['highlights'][0]['detail'] = '自身 20.100 ms · 调用 10 次'
@@ -233,10 +247,12 @@ refreshed_state['hotspots'][0]['selfMs'] = 20.1
 tracy_card.setProperty('state', refreshed_state)
 details_panel.setProperty('state', refreshed_state)
 QTest.qWait(120)
+wait_for_content_height_stable(main_flickable)
 position_after_refresh = wait_for_scroll_position(main_flickable, position_before_refresh)
 assert abs(position_after_refresh - position_before_refresh) < 4.0, (
     position_before_refresh, position_after_refresh,
-    main_flickable.property('contentHeight')
+    main_flickable.property('contentHeight'), height_before_refresh,
+    main_flickable.property('height'),
 )
 
 details_button.clicked.emit()
